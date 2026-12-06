@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"strings"
 	"unicode"
@@ -597,6 +598,10 @@ func ParsePendingSponsorChangesJSON(raw, artworkPublicURL string) (PendingSponso
 	var parsed PendingSponsorChanges
 	if err := dec.Decode(&parsed); err != nil {
 		return PendingSponsorChanges{}, invalidInputError(fmt.Sprintf("invalid pending sponsor changes JSON: %v", err))
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return PendingSponsorChanges{}, invalidInputError("pending sponsor changes must contain a single JSON object")
 	}
 	return parsed.Validate(artworkPublicURL)
 }

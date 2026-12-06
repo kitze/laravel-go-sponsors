@@ -195,7 +195,8 @@ func (s *Service) CreatePendingBooking(ctx context.Context, input CreateBooking)
 		externalID = "sp_" + randomHex(12)
 	}
 
-	if _, ok := ParsePlacement(string(input.Placement)); !ok {
+	placement, ok := ParsePlacement(string(input.Placement))
+	if !ok {
 		return Sponsor{}, invalidInputError(fmt.Sprintf("unsupported placement %q", input.Placement))
 	}
 
@@ -266,7 +267,7 @@ func (s *Service) CreatePendingBooking(ctx context.Context, input CreateBooking)
 	}
 
 	// Fail fast before checkout if inventory is permanently closed or currently full.
-	switch input.Placement {
+	switch placement {
 	case PlacementSpotlight:
 		avail, err := s.SpotlightAvailability(ctx)
 		if err != nil {
@@ -288,7 +289,7 @@ func (s *Service) CreatePendingBooking(ctx context.Context, input CreateBooking)
 	now := s.now()
 	rec := Sponsor{
 		ExternalID:          externalID,
-		Placement:           string(input.Placement),
+		Placement:           string(placement),
 		Duration:            input.Duration.String(),
 		DurationDays:        durDays,
 		Status:              string(StatusPending),
@@ -388,8 +389,8 @@ func (s *Service) ExpireEnded(ctx context.Context) (int64, error) {
 
 // PruneStalePending expires abandoned pending bookings created at or before now - olderThanSecs.
 func (s *Service) PruneStalePending(ctx context.Context, olderThanSecs int64) (int64, error) {
-	if olderThanSecs <= 0 {
-		return 0, invalidInputError("older_than_secs must be positive")
+	if olderThanSecs <= 0 || olderThanSecs > math.MaxInt64/int64(time.Second) {
+		return 0, invalidInputError("older_than_secs must be positive and within supported duration range")
 	}
 	now := s.now()
 	cutoff := now.Add(-time.Duration(olderThanSecs) * time.Second)
@@ -564,61 +565,72 @@ func (s *Service) FetchRemoteFeed(ctx context.Context) ([]RemoteSponsor, error) 
 		s.feedMu.Unlock()
 		return out, nil
 	}
-	if flight, inFlight := s.feedFlights[cacheKey]; inFlight {
+	flight, inFlight := s.feedFlights[cacheKey]
+	if !inFlight {
+		flight = &feedFlight{done: make(chan struct{})}
+		s.feedFlights[cacheKey] = flight
+		staleEntry := s.feedCache[cacheKey]
 		s.feedMu.Unlock()
-		select {
-		case <-flight.done:
-			if flight.err != nil {
-				return nil, flight.err
+
+		s.mu.RLock()
+		timeout := s.httpClient.Timeout
+		s.mu.RUnlock()
+		if timeout <= 0 {
+			timeout = defaultFeedTimeout
+		}
+
+		// Detach the shared single-flight fetch from the leader's request cancellation
+		// so one caller with a short deadline cannot poison concurrent waiters.
+		baseCtx := ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		go func() {
+			fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), timeout)
+			defer cancel()
+
+			items, fetchErr := s.fetchRemoteFeedUpstream(fetchCtx, urlStr)
+			completedAt := s.now()
+
+			s.feedMu.Lock()
+			delete(s.feedFlights, cacheKey)
+			if fetchErr == nil {
+				freshUntil := completedAt.Add(time.Duration(cfg.RemoteCacheTTLSecs) * time.Second)
+				staleUntil := freshUntil
+				if cfg.RemoteStaleTTLSecs > 0 {
+					staleUntil = freshUntil.Add(time.Duration(cfg.RemoteStaleTTLSecs) * time.Second)
+				}
+				s.feedCache[cacheKey] = &cachedFeedEntry{
+					items:      cloneRemoteSponsors(items),
+					fetchedAt:  completedAt,
+					freshUntil: freshUntil,
+					staleUntil: staleUntil,
+				}
+				flight.items = items
+				flight.err = nil
+			} else if staleEntry != nil && cfg.RemoteStaleTTLSecs > 0 && completedAt.Before(staleEntry.staleUntil) {
+				// Stale-while-revalidate fallback: if upstream failed but a stale copy is still within its window, serve it!
+				flight.items = cloneRemoteSponsors(staleEntry.items)
+				flight.err = nil
+			} else {
+				flight.err = fetchErr
 			}
-			return cloneRemoteSponsors(flight.items), nil
-		case <-ctx.Done():
-			return nil, remoteFeedError("context canceled while waiting for remote feed")
-		}
-	}
-	flight := &feedFlight{done: make(chan struct{})}
-	s.feedFlights[cacheKey] = flight
-	staleEntry := s.feedCache[cacheKey]
-	s.feedMu.Unlock()
-
-	items, fetchErr := s.fetchRemoteFeedUpstream(ctx, urlStr)
-	completedAt := s.now()
-
-	s.feedMu.Lock()
-	delete(s.feedFlights, cacheKey)
-	if fetchErr == nil {
-		freshUntil := completedAt.Add(time.Duration(cfg.RemoteCacheTTLSecs) * time.Second)
-		staleUntil := freshUntil
-		if cfg.RemoteStaleTTLSecs > 0 {
-			staleUntil = freshUntil.Add(time.Duration(cfg.RemoteStaleTTLSecs) * time.Second)
-		}
-		s.feedCache[cacheKey] = &cachedFeedEntry{
-			items:      cloneRemoteSponsors(items),
-			fetchedAt:  completedAt,
-			freshUntil: freshUntil,
-			staleUntil: staleUntil,
-		}
-		flight.items = items
-		flight.err = nil
-		close(flight.done)
+			close(flight.done)
+			s.feedMu.Unlock()
+		}()
+	} else {
 		s.feedMu.Unlock()
-		return cloneRemoteSponsors(items), nil
 	}
 
-	// Stale-while-revalidate fallback: if upstream failed but a stale copy is still within its window, serve it!
-	if staleEntry != nil && cfg.RemoteStaleTTLSecs > 0 && completedAt.Before(staleEntry.staleUntil) {
-		fallback := cloneRemoteSponsors(staleEntry.items)
-		flight.items = fallback
-		flight.err = nil
-		close(flight.done)
-		s.feedMu.Unlock()
-		return cloneRemoteSponsors(fallback), nil
+	select {
+	case <-flight.done:
+		if flight.err != nil {
+			return nil, flight.err
+		}
+		return cloneRemoteSponsors(flight.items), nil
+	case <-ctx.Done():
+		return nil, remoteFeedError("context canceled while waiting for remote feed")
 	}
-
-	flight.err = fetchErr
-	close(flight.done)
-	s.feedMu.Unlock()
-	return nil, fetchErr
 }
 
 func (s *Service) fetchRemoteFeedUpstream(ctx context.Context, feedURL string) ([]RemoteSponsor, error) {

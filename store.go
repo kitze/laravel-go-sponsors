@@ -60,6 +60,16 @@ func (m *MemoryStore) CreatePending(_ context.Context, record Sponsor) (Sponsor,
 	if _, exists := m.byExternalID[record.ExternalID]; exists {
 		return Sponsor{}, conflictError(fmt.Sprintf("sponsor booking with external_id %q already exists", record.ExternalID))
 	}
+	if record.PolarCheckoutID != nil && *record.PolarCheckoutID != "" {
+		if _, exists := m.byCheckoutID[*record.PolarCheckoutID]; exists {
+			return Sponsor{}, conflictError("polar_checkout_id is already attached to another booking")
+		}
+	}
+	if record.PolarOrderID != nil && *record.PolarOrderID != "" {
+		if _, exists := m.byOrderID[*record.PolarOrderID]; exists {
+			return Sponsor{}, conflictError("polar_order_id is already bound to another booking")
+		}
+	}
 
 	cp := record.Clone()
 	cp.ID = m.nextID
@@ -376,7 +386,8 @@ func (m *MemoryStore) SpotlightAvailability(_ context.Context, now time.Time) (S
 	var maxEnd *int64
 
 	for _, rec := range m.byID {
-		if rec.Status != string(StatusActive) || rec.Placement != string(PlacementSpotlight) {
+		p, ok := rec.ParsedPlacement()
+		if rec.Status != string(StatusActive) || !ok || p != PlacementSpotlight {
 			continue
 		}
 		if rec.IsLifetime() {
@@ -514,7 +525,8 @@ func (m *MemoryStore) ListForOwner(_ context.Context, ownerUserID string, limit,
 func (m *MemoryStore) computeSpotlightStartLocked(nowSecs int64) (start int64, lifetimeTaken bool) {
 	var maxEnd *int64
 	for _, rec := range m.byID {
-		if rec.Status != string(StatusActive) || rec.Placement != string(PlacementSpotlight) {
+		p, ok := rec.ParsedPlacement()
+		if rec.Status != string(StatusActive) || !ok || p != PlacementSpotlight {
 			continue
 		}
 		if rec.IsLifetime() {
@@ -537,7 +549,8 @@ func (m *MemoryStore) computeSpotlightStartLocked(nowSecs int64) (start int64, l
 func (m *MemoryStore) countActiveGridLocked(nowSecs int64) int {
 	count := 0
 	for _, rec := range m.byID {
-		if rec.Status != string(StatusActive) || rec.Placement != string(PlacementGrid) {
+		p, ok := rec.ParsedPlacement()
+		if rec.Status != string(StatusActive) || !ok || p != PlacementGrid {
 			continue
 		}
 		if rec.IsLifetime() || (rec.EndsAt != nil && *rec.EndsAt > nowSecs) {

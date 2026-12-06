@@ -529,3 +529,132 @@ func TestMasterHubHelpersAndLaravelPackageIntegration(t *testing.T) {
 		t.Fatalf("unexpected grid slots: %+v", active.Grid)
 	}
 }
+
+func TestSecurityRegressionsPlacementCanonicalizationPruneOverflowSingleFlightAndStrictJSON(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. Non-canonical placement ("GRID", "SPOTLIGHT") must be normalized and enforced in inventory & lifetime locks.
+	cfg := sponsors.DefaultConfig()
+	cfg.MaxGridSlots = 1
+	now := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	cfg.Now = func() time.Time { return now }
+	svc, err := sponsors.NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	g1 := sponsors.NewCreateBooking(sponsors.Placement("GRID"), sponsors.DurationMonth, "GridA", "First", "https://a.dev")
+	g1.ExternalID = "grid_upper_1"
+	createdG1, err := svc.CreatePendingBooking(ctx, g1)
+	if err != nil {
+		t.Fatalf("CreatePendingBooking GRID: %v", err)
+	}
+	if createdG1.Placement != string(sponsors.PlacementGrid) {
+		t.Fatalf("expected canonical placement %q, got %q", sponsors.PlacementGrid, createdG1.Placement)
+	}
+	if _, err := svc.ActivatePaid(ctx, "grid_upper_1", "ord_u1", 5000); err != nil {
+		t.Fatalf("ActivatePaid grid_upper_1: %v", err)
+	}
+	// Grid is now full (1/1) -> creating another GRID booking must fail fast with ErrGridCapacityFull.
+	g2 := sponsors.NewCreateBooking(sponsors.Placement(" Grid "), sponsors.DurationMonth, "GridB", "Second", "https://b.dev")
+	g2.ExternalID = "grid_upper_2"
+	if _, err := svc.CreatePendingBooking(ctx, g2); !errors.Is(err, sponsors.ErrGridCapacityFull) {
+		t.Fatalf("expected ErrGridCapacityFull for non-canonical placement, got %v", err)
+	}
+
+	// Same for SPOTLIGHT lifetime lock.
+	s1 := sponsors.NewCreateBooking(sponsors.Placement("SPOTLIGHT"), sponsors.DurationLifetime, "SpotA", "Forever", "https://spot.dev")
+	s1.ExternalID = "spot_upper_1"
+	if _, err := svc.CreatePendingBooking(ctx, s1); err != nil {
+		t.Fatalf("CreatePendingBooking SPOTLIGHT: %v", err)
+	}
+	if _, err := svc.ActivatePaid(ctx, "spot_upper_1", "ord_s1", 50000); err != nil {
+		t.Fatalf("ActivatePaid spot_upper_1: %v", err)
+	}
+	s2 := sponsors.NewCreateBooking(sponsors.Placement("Spotlight"), sponsors.DurationDay, "SpotB", "Blocked", "https://spot2.dev")
+	if _, err := svc.CreatePendingBooking(ctx, s2); !errors.Is(err, sponsors.ErrSpotlightLifetimeTaken) {
+		t.Fatalf("expected ErrSpotlightLifetimeTaken for non-canonical placement, got %v", err)
+	}
+
+	// 2. PruneStalePending must reject overflowing olderThanSecs rather than wrapping to a future cutoff.
+	if _, err := svc.PruneStalePending(ctx, 18_446_744_073); !errors.Is(err, sponsors.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput on duration overflow, got %v", err)
+	}
+
+	// 3. ParsePendingSponsorChangesJSON must reject trailing JSON values or garbage.
+	for _, trailing := range []string{
+		`{"name":"Acme","description":"Valid description","url":"https://acme.dev"} {"extra":true}`,
+		`{"name":"Acme","description":"Valid description","url":"https://acme.dev"} GARBAGE`,
+	} {
+		if _, err := sponsors.ParsePendingSponsorChangesJSON(trailing, ""); !errors.Is(err, sponsors.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for trailing payload %q, got %v", trailing, err)
+		}
+	}
+
+	// 4. MemoryStore.CreatePending must enforce uniqueness on pre-set PolarCheckoutID / PolarOrderID.
+	st := sponsors.NewMemoryStore()
+	chkID := "chk_dup"
+	ordID := "ord_dup"
+	if _, err := st.CreatePending(ctx, sponsors.Sponsor{ExternalID: "dup_1", PolarCheckoutID: &chkID, PolarOrderID: &ordID}); err != nil {
+		t.Fatalf("first CreatePending: %v", err)
+	}
+	if _, err := st.CreatePending(ctx, sponsors.Sponsor{ExternalID: "dup_2", PolarCheckoutID: &chkID}); !errors.Is(err, sponsors.ErrConflict) {
+		t.Fatalf("expected ErrConflict for duplicate PolarCheckoutID, got %v", err)
+	}
+	if _, err := st.CreatePending(ctx, sponsors.Sponsor{ExternalID: "dup_3", PolarOrderID: &ordID}); !errors.Is(err, sponsors.ErrConflict) {
+		t.Fatalf("expected ErrConflict for duplicate PolarOrderID, got %v", err)
+	}
+
+	// 5. Single-flight remote feed fetch must not fail concurrent waiters when the leader cancels early.
+	unblock := make(chan struct{})
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-unblock
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"sponsors":[{"id":"s1","name":"Acme","tagline":"Tools","url":"https://acme.dev"}]}`))
+	}))
+	defer srv.Close()
+
+	fCfg := sponsors.DefaultConfig()
+	fCfg.RemoteFeedURL = srv.URL
+	fCfg.AllowInsecureRemoteFeed = true
+	fSvc, err := sponsors.NewService(fCfg)
+	if err != nil {
+		t.Fatalf("NewService feed: %v", err)
+	}
+
+	leaderCtx, cancelLeader := context.WithCancel(ctx)
+	leaderErrCh := make(chan error, 1)
+	go func() {
+		_, err := fSvc.FetchRemoteFeed(leaderCtx)
+		leaderErrCh <- err
+	}()
+	<-started
+
+	waiterDone := make(chan struct{})
+	var waiterItems []sponsors.RemoteSponsor
+	var waiterErr error
+	go func() {
+		defer close(waiterDone)
+		waiterItems, waiterErr = fSvc.FetchRemoteFeed(ctx)
+	}()
+
+	// Let waiter join the flight, then cancel leader before upstream finishes.
+	time.Sleep(20 * time.Millisecond)
+	cancelLeader()
+	if err := <-leaderErrCh; !errors.Is(err, sponsors.ErrRemoteFeed) {
+		t.Fatalf("expected canceled leader to get ErrRemoteFeed, got %v", err)
+	}
+
+	close(unblock)
+	<-waiterDone
+	if waiterErr != nil || len(waiterItems) != 1 || waiterItems[0].ID != "s1" {
+		t.Fatalf("waiter must succeed despite leader cancel: items=%+v err=%v", waiterItems, waiterErr)
+	}
+}

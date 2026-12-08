@@ -29,17 +29,17 @@ import (
 )
 
 const (
-	maxNameChars         = 120
-	maxTaglineChars      = 255
-	maxBadgeChars        = 64
-	maxExternalIDBytes   = 64
-	maxIDBytes           = 128
-	maxEmailBytes        = 255
-	maxRemoteFeedBytes   = 512 * 1024
-	maxRemoteFeedItems   = 100
-	defaultOwnerLimit    = 100
-	maxOwnerLimit        = 200
-	defaultFeedTimeout   = 10 * time.Second
+	maxNameChars       = 120
+	maxTaglineChars    = 255
+	maxBadgeChars      = 64
+	maxExternalIDBytes = 64
+	maxIDBytes         = 128
+	maxEmailBytes      = 255
+	maxRemoteFeedBytes = 512 * 1024
+	maxRemoteFeedItems = 100
+	defaultOwnerLimit  = 100
+	maxOwnerLimit      = 200
+	defaultFeedTimeout = 10 * time.Second
 )
 
 type cachedFeedEntry struct {
@@ -103,6 +103,29 @@ func (s *Service) Register(app *laravel.Registrar) error {
 	cfg.RemoteCacheTTLSecs = int64(env.Int("SPONSORS_REMOTE_CACHE_TTL_SECS", DefaultRemoteCacheTTLSecs))
 	cfg.RemoteStaleTTLSecs = int64(env.Int("SPONSORS_REMOTE_STALE_TTL_SECS", DefaultRemoteStaleTTLSecs))
 	cfg.MaxGridSlots = env.Int("SPONSORS_MAX_GRID_SLOTS", DefaultMaxGridSlots)
+	cfg.SiteName = env.String("SPONSORS_SITE_NAME", env.String("APP_NAME", ""))
+	cfg.SiteURL = strings.TrimRight(strings.TrimSpace(env.String("APP_URL", "")), "/")
+	cfg.SiteDomain = env.String("SPONSORS_SITE_DOMAIN", "")
+	if cfg.SiteDomain == "" && cfg.SiteURL != "" {
+		if parsed, err := url.Parse(cfg.SiteURL); err == nil {
+			cfg.SiteDomain = strings.TrimPrefix(strings.ToLower(parsed.Hostname()), "www.")
+		}
+	}
+	if v := int64(env.Int("SPONSORS_MONTHLY_CENTS", int(DefaultSiteMonthlyPriceCents))); v > 0 {
+		cfg.MonthlyPriceCents = v
+	}
+	if v := int64(env.Int("SPONSORS_YEARLY_MONTHLY_CENTS", int(DefaultSiteYearlyMonthlyPriceCents))); v > 0 {
+		cfg.YearlyMonthlyPriceCents = v
+	}
+	if v := int64(env.Int("SPONSORS_YEARLY_TOTAL_CENTS", int(DefaultSiteYearlyTotalCents))); v > 0 {
+		cfg.YearlyTotalCents = v
+	}
+	cfg.PolarMonthlyProductID = strings.TrimSpace(env.String("SPONSORS_POLAR_MONTHLY_PRODUCT_ID", ""))
+	cfg.PolarYearlyProductID = strings.TrimSpace(env.String("SPONSORS_POLAR_YEARLY_PRODUCT_ID", ""))
+	if netURL := strings.TrimSpace(env.String("SPONSORS_NETWORK_CHECKOUT_URL", "")); netURL != "" {
+		cfg.NetworkCheckoutURL = netURL
+	}
+	cfg.SetupSecret = strings.TrimSpace(env.String("SPONSORS_SETUP_SECRET", env.String("APP_KEY", "")))
 
 	for _, fn := range s.configure {
 		if fn != nil {

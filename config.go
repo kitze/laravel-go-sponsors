@@ -1,6 +1,7 @@
 package sponsors
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -17,10 +18,37 @@ const (
 	DefaultRemoteCacheTTLSecs = 300
 	DefaultRemoteStaleTTLSecs = 3600
 	DefaultMaxGridSlots       = 6
+
+	DefaultSiteMonthlyPriceCents       int64 = 9_900
+	DefaultSiteYearlyMonthlyPriceCents int64 = 6_900
+	DefaultSiteYearlyTotalCents        int64 = 82_800
 )
 
+// PolarCheckoutRequest carries the payload needed by an app's Polar client to open a checkout session.
+type PolarCheckoutRequest struct {
+	ProductID     string
+	CustomerEmail string
+	SuccessURL    string
+	BookingID     string
+	Interval      SponsorInterval
+	Metadata      map[string]any
+}
+
+// PolarCheckoutResult is the checkout session returned by Polar.
+type PolarCheckoutResult struct {
+	CheckoutID  string
+	CheckoutURL string
+}
+
+// PolarCheckoutVerification describes the live payment state of a Polar checkout session.
+type PolarCheckoutVerification struct {
+	Paid            bool
+	OrderID         string
+	PaidAmountCents int64
+}
+
 // Config controls the sponsors service, inventory ceiling, outbound referral tags,
-// and optional remote JSON feed fetching/caching.
+// optional remote JSON feed fetching/caching, and self-serve single-site checkout.
 type Config struct {
 	// RefTag is optionally appended as ?ref=... on outbound https:// sponsor URLs
 	// without clobbering existing query parameters or an existing ref param.
@@ -48,6 +76,59 @@ type Config struct {
 	// Env: SPONSORS_MAX_GRID_SLOTS (default 6)
 	MaxGridSlots int
 
+	// SiteName is the display name of the host product (e.g. "EveryIcon").
+	// Env: SPONSORS_SITE_NAME (fallback: APP_NAME)
+	SiteName string
+
+	// SiteDomain is the public domain shown in the self-serve sponsor dialog (e.g. "everyicon.dev").
+	// Env: SPONSORS_SITE_DOMAIN (fallback: host of APP_URL)
+	SiteDomain string
+
+	// SiteURL is the canonical origin used to build post-checkout setup return URLs (e.g. "https://everyicon.dev").
+	// Env: APP_URL
+	SiteURL string
+
+	// SetupPath is the frontend path where buyers configure their ad after Polar checkout (default "/sponsors/setup").
+	SetupPath string
+
+	// MonthlyPriceCents is the single-site monthly sponsorship price in USD cents (default 9900 = $99/mo).
+	// Env: SPONSORS_MONTHLY_CENTS
+	MonthlyPriceCents int64
+
+	// YearlyMonthlyPriceCents is the effective per-month price when billed annually (default 6900 = $69/mo).
+	// Env: SPONSORS_YEARLY_MONTHLY_CENTS
+	YearlyMonthlyPriceCents int64
+
+	// YearlyTotalCents is the total annual checkout amount in USD cents (default 82800 = $828/yr).
+	// Env: SPONSORS_YEARLY_TOTAL_CENTS
+	YearlyTotalCents int64
+
+	// PolarMonthlyProductID is the Polar product ID for single-site monthly sponsorship.
+	// Env: SPONSORS_POLAR_MONTHLY_PRODUCT_ID
+	PolarMonthlyProductID string
+
+	// PolarYearlyProductID is the Polar product ID for single-site yearly sponsorship.
+	// Env: SPONSORS_POLAR_YEARLY_PRODUCT_ID
+	PolarYearlyProductID string
+
+	// NetworkCheckoutURL is the URL for sponsoring across all of Kitze's projects (default https://www.kitze.io/sponsors).
+	// Env: SPONSORS_NETWORK_CHECKOUT_URL
+	NetworkCheckoutURL string
+
+	// SetupSecret signs stateless HMAC setup tokens for post-checkout ad configuration.
+	// Env: SPONSORS_SETUP_SECRET (fallback: APP_KEY)
+	SetupSecret string
+
+	// Perks lists the single-site sponsorship perks displayed inside the sponsor checkout dialog.
+	Perks []string
+
+	// CreatePolarCheckout creates a Polar checkout session for frictionless single-site checkout.
+	CreatePolarCheckout func(ctx context.Context, req PolarCheckoutRequest) (PolarCheckoutResult, error)
+
+	// VerifyPolarCheckout optionally verifies whether a Polar checkout session has already paid
+	// when a buyer lands on the setup page before webhook delivery completes.
+	VerifyPolarCheckout func(ctx context.Context, checkoutID string) (PolarCheckoutVerification, error)
+
 	// Store overrides the default in-memory concurrency-safe sponsor booking store.
 	Store Store
 
@@ -62,9 +143,14 @@ type Config struct {
 // DefaultConfig returns a Config initialized with the standard defaults.
 func DefaultConfig() Config {
 	return Config{
-		RemoteCacheTTLSecs: DefaultRemoteCacheTTLSecs,
-		RemoteStaleTTLSecs: DefaultRemoteStaleTTLSecs,
-		MaxGridSlots:       DefaultMaxGridSlots,
+		RemoteCacheTTLSecs:      DefaultRemoteCacheTTLSecs,
+		RemoteStaleTTLSecs:      DefaultRemoteStaleTTLSecs,
+		MaxGridSlots:            DefaultMaxGridSlots,
+		SetupPath:               "/sponsors/setup",
+		MonthlyPriceCents:       DefaultSiteMonthlyPriceCents,
+		YearlyMonthlyPriceCents: DefaultSiteYearlyMonthlyPriceCents,
+		YearlyTotalCents:        DefaultSiteYearlyTotalCents,
+		NetworkCheckoutURL:      DefaultSponsorCheckoutURL,
 	}
 }
 

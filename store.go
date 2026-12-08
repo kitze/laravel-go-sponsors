@@ -10,6 +10,20 @@ import (
 
 const secondsPerDay int64 = 86_400
 
+// CreativeUpdate holds sponsor-editable creative fields updated during post-checkout ad setup.
+type CreativeUpdate struct {
+	Name    string
+	Tagline string
+	URL     string
+	LogoURL *string
+	Badge   *string
+}
+
+// CreativeUpdater is an optional Store capability for self-serve ad creative updates.
+type CreativeUpdater interface {
+	UpdateCreative(ctx context.Context, externalID string, update CreativeUpdate, now time.Time) (Sponsor, error)
+}
+
 // Store defines the persistence and atomic inventory locking contract for sponsorship bookings.
 // Implementations must serialize concurrent spotlight and grid activations per placement.
 type Store interface {
@@ -520,6 +534,24 @@ func (m *MemoryStore) ListForOwner(_ context.Context, ownerUserID string, limit,
 		end = len(matches)
 	}
 	return matches[offset:end], nil
+}
+
+func (m *MemoryStore) UpdateCreative(_ context.Context, externalID string, update CreativeUpdate, now time.Time) (Sponsor, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	id, ok := m.byExternalID[externalID]
+	if !ok {
+		return Sponsor{}, notFoundError()
+	}
+	rec := m.byID[id]
+	rec.Name = update.Name
+	rec.Tagline = update.Tagline
+	rec.URL = update.URL
+	rec.LogoURL = cloneStringPtr(update.LogoURL)
+	rec.Badge = cloneStringPtr(update.Badge)
+	rec.UpdatedAt = now.UTC()
+	return rec.Clone(), nil
 }
 
 func (m *MemoryStore) computeSpotlightStartLocked(nowSecs int64) (start int64, lifetimeTaken bool) {

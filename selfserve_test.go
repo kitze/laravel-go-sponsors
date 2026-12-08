@@ -65,8 +65,16 @@ func TestSelfServeCheckoutPolarActivationAndCreativeSetup(t *testing.T) {
 	}
 
 	payloadBeforeSetup := svc.BuildPublicPayload(ctx, nil)
-	if len(payloadBeforeSetup.Items) != 0 {
-		t.Fatalf("expected unconfigured placeholder booking to stay hidden, got %d items", len(payloadBeforeSetup.Items))
+	for _, item := range payloadBeforeSetup.Items {
+		if item.IsLocal {
+			t.Fatalf("expected unconfigured placeholder booking to stay hidden, got local item %+v", item)
+		}
+		if item.ID == "kitze-everyicon" {
+			t.Fatalf("expected current site domain everyicon.dev to be excluded from KitzeProducts")
+		}
+	}
+	if len(payloadBeforeSetup.Items) < 15 {
+		t.Fatalf("expected canonical Kitze products in public feed, got %d items", len(payloadBeforeSetup.Items))
 	}
 	if !payloadBeforeSetup.SiteCheckoutReady || len(payloadBeforeSetup.Plans) != 2 {
 		t.Fatalf("expected site checkout ready with 2 plans, got %+v", payloadBeforeSetup)
@@ -102,8 +110,8 @@ func TestSelfServeCheckoutPolarActivationAndCreativeSetup(t *testing.T) {
 	}
 
 	payloadAfterSetup := svc.BuildPublicPayload(ctx, nil)
-	if len(payloadAfterSetup.Items) != 1 {
-		t.Fatalf("expected 1 live local sponsor, got %d", len(payloadAfterSetup.Items))
+	if payloadAfterSetup.ActiveCount != 1 {
+		t.Fatalf("expected 1 live local sponsor activeCount, got %d", payloadAfterSetup.ActiveCount)
 	}
 	item := payloadAfterSetup.Items[0]
 	if item.Name != "Acme Cloud" || !item.IsLocal || item.IsHouse || item.URL != "https://acme.dev?ref=everyicon.dev" {

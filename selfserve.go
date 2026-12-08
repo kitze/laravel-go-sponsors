@@ -307,57 +307,83 @@ func (s *Service) BuildPublicPayload(ctx context.Context, houseFallbacks []House
 		}
 	}
 
-	// 2. Fetch remote Kitze network sponsors (bounded 2s timeout, cached in-memory).
+	// 2. Fetch remote Kitze network sponsors (bounded 2s timeout, cached in-memory) and weave in
+	// Kitze's own products (houseFallbacks) so both paid sponsors and Kitze's product catalog show across apps.
 	fetchCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	remoteItems, remoteErr := s.FetchRemoteFeed(fetchCtx)
 
 	remoteIDs := make(map[string]struct{}, len(remoteItems))
-	var fallbacks []HouseSponsor
+	paidPool := make([]HouseSponsor, 0, len(remoteItems))
 	if remoteErr == nil && len(remoteItems) > 0 {
-		fallbacks = make([]HouseSponsor, 0, len(remoteItems))
 		for _, item := range remoteItems {
 			h := item.ToHouseSponsor()
 			remoteIDs[h.ID] = struct{}{}
-			fallbacks = append(fallbacks, h)
+			paidPool = append(paidPool, h)
 		}
-	} else if len(items) == 0 {
-		fallbacks = houseFallbacks
 	}
 
-	if len(fallbacks) > 0 {
-		active, err := s.ActiveSlots(ctx, fallbacks)
-		if err == nil {
-			appendView := func(v SponsorView) {
-				if _, dup := seen[v.ID]; dup {
-					return
-				}
-				if v.Badge != nil && *v.Badge == PendingSetupBadge {
-					return
-				}
-				seen[v.ID] = struct{}{}
-				isHouse := v.IsHouse
-				if _, fromRemote := remoteIDs[v.ID]; fromRemote {
-					isHouse = false
-				}
-				_, isLocal := localConfigured[v.ID]
-				items = append(items, SiteSponsorItem{
-					ID:      v.ID,
-					Name:    v.Name,
-					Tagline: v.Tagline,
-					URL:     v.URL,
-					LogoURL: cloneStringPtr(v.LogoURL),
-					Badge:   cloneStringPtr(v.Badge),
-					IsHouse: isHouse,
-					IsLocal: isLocal,
-				})
-			}
-			if active.Spotlight != nil {
-				appendView(*active.Spotlight)
-			}
-			for _, g := range active.Grid {
-				appendView(g)
-			}
+	housePool := houseFallbacks
+	if len(housePool) == 0 {
+		housePool = KitzeProducts(siteDomain)
+	}
+
+	// Deterministic daily rotation on both pools, interleaving Kitze's products subtly into the paid pool
+	// while keeping paid sponsors prominent at the top.
+	sortDailyWeighted(paidPool, day, func(h HouseSponsor) (string, int) {
+		w := h.Weight
+		if w <= 0 {
+			w = 1
+		}
+		return h.ID, w
+	})
+	sortDailyWeighted(housePool, day, func(h HouseSponsor) (string, int) {
+		w := h.Weight
+		if w <= 0 {
+			w = 1
+		}
+		return h.ID, w
+	})
+
+	appendHouse := func(h HouseSponsor, isHouse bool) {
+		if _, dup := seen[h.ID]; dup {
+			return
+		}
+		if h.Badge == PendingSetupBadge {
+			return
+		}
+		seen[h.ID] = struct{}{}
+		var logoPtr, badgePtr *string
+		if strings.TrimSpace(h.LogoURL) != "" {
+			l := strings.TrimSpace(h.LogoURL)
+			logoPtr = &l
+		}
+		if strings.TrimSpace(h.Badge) != "" {
+			b := strings.TrimSpace(h.Badge)
+			badgePtr = &b
+		}
+		items = append(items, SiteSponsorItem{
+			ID:      h.ID,
+			Name:    h.Name,
+			Tagline: h.Tagline,
+			URL:     WithRefParam(h.URL, refTag),
+			LogoURL: logoPtr,
+			Badge:   badgePtr,
+			IsHouse: isHouse,
+			IsLocal: false,
+		})
+	}
+
+	pi, hi := 0, 0
+	for pi < len(paidPool) || hi < len(housePool) {
+		// Emit 2 paid sponsors then 1 Kitze product for a balanced rhythm across rails & grids.
+		for k := 0; k < 2 && pi < len(paidPool); k++ {
+			appendHouse(paidPool[pi], false)
+			pi++
+		}
+		if hi < len(housePool) {
+			appendHouse(housePool[hi], true)
+			hi++
 		}
 	}
 

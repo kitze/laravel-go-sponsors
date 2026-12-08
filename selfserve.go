@@ -235,8 +235,10 @@ func (s *Service) BuildPublicPayload(ctx context.Context, houseFallbacks []House
 		yearlyTotalCents = DefaultSiteYearlyTotalCents
 	}
 
-	monthlyReady := cfg.CreatePolarCheckout != nil && strings.TrimSpace(cfg.PolarMonthlyProductID) != ""
-	yearlyReady := cfg.CreatePolarCheckout != nil && strings.TrimSpace(cfg.PolarYearlyProductID) != ""
+	monthlyReady := (cfg.CreatePolarCheckout != nil && strings.TrimSpace(cfg.PolarMonthlyProductID) != "") ||
+		strings.TrimSpace(cfg.PolarMonthlyCheckoutURL) != ""
+	yearlyReady := (cfg.CreatePolarCheckout != nil && strings.TrimSpace(cfg.PolarYearlyProductID) != "") ||
+		strings.TrimSpace(cfg.PolarYearlyCheckoutURL) != ""
 
 	savingsPct := int64(0)
 	if monthlyCents > yearlyMonthlyCents && monthlyCents > 0 {
@@ -378,13 +380,24 @@ func (s *Service) BuildPublicPayload(ctx context.Context, houseFallbacks []House
 	}
 }
 
+func directCheckoutURLWithEmail(rawURL, email string) (string, error) {
+	parsed, err := ValidateHTTPSURL(rawURL)
+	if err != nil {
+		return "", invalidConfigError("invalid Polar checkout link URL")
+	}
+	if trimmedEmail := strings.TrimSpace(email); trimmedEmail != "" {
+		q := parsed.Query()
+		q.Set("customer_email", trimmedEmail)
+		parsed.RawQuery = q.Encode()
+	}
+	return parsed.String(), nil
+}
+
 // StartSiteCheckout creates a pending single-site sponsor booking and opens a Polar checkout session
-// that redirects straight to the self-serve ad setup page upon completion.
+// that redirects straight to the self-serve ad setup page upon completion. When server-side Polar
+// API credentials are not yet active, it falls back seamlessly to a configured Polar Checkout Link.
 func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest) (SiteCheckoutResponse, error) {
 	cfg := s.Config()
-	if cfg.CreatePolarCheckout == nil {
-		return SiteCheckoutResponse{}, invalidConfigError("Polar sponsor checkout is not configured on this site")
-	}
 
 	interval, ok := ParseSponsorInterval(req.Interval)
 	if !ok {
@@ -392,10 +405,12 @@ func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest
 	}
 
 	var productID string
+	var directCheckoutURL string
 	var expectedCents int64
 	var dur Duration
 	if interval == IntervalYearly {
 		productID = strings.TrimSpace(cfg.PolarYearlyProductID)
+		directCheckoutURL = strings.TrimSpace(cfg.PolarYearlyCheckoutURL)
 		expectedCents = cfg.YearlyTotalCents
 		if expectedCents <= 0 {
 			expectedCents = DefaultSiteYearlyTotalCents
@@ -403,6 +418,7 @@ func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest
 		dur = DurationYear
 	} else {
 		productID = strings.TrimSpace(cfg.PolarMonthlyProductID)
+		directCheckoutURL = strings.TrimSpace(cfg.PolarMonthlyCheckoutURL)
 		expectedCents = cfg.MonthlyPriceCents
 		if expectedCents <= 0 {
 			expectedCents = DefaultSiteMonthlyPriceCents
@@ -410,8 +426,15 @@ func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest
 		dur = DurationMonth
 	}
 
-	if productID == "" {
-		return SiteCheckoutResponse{}, invalidConfigError(fmt.Sprintf("Polar product ID not configured for %s sponsorship", interval))
+	if cfg.CreatePolarCheckout == nil || productID == "" {
+		if directCheckoutURL != "" {
+			checkoutURL, err := directCheckoutURLWithEmail(directCheckoutURL, req.Email)
+			if err != nil {
+				return SiteCheckoutResponse{}, err
+			}
+			return SiteCheckoutResponse{CheckoutURL: checkoutURL}, nil
+		}
+		return SiteCheckoutResponse{}, invalidConfigError(fmt.Sprintf("Polar checkout is not configured for %s sponsorship", interval))
 	}
 
 	siteURL := strings.TrimRight(strings.TrimSpace(cfg.SiteURL), "/")
@@ -471,6 +494,12 @@ func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest
 	})
 	if err != nil {
 		_, _ = s.CancelBooking(ctx, booking.ExternalID)
+		if errors.Is(err, ErrInvalidConfig) && directCheckoutURL != "" {
+			checkoutURL, linkErr := directCheckoutURLWithEmail(directCheckoutURL, req.Email)
+			if linkErr == nil {
+				return SiteCheckoutResponse{CheckoutURL: checkoutURL}, nil
+			}
+		}
 		return SiteCheckoutResponse{}, err
 	}
 
@@ -656,14 +685,14 @@ func (s *Service) SaveSetupHandler() web.Handler {
 }
 
 func sponsorErrorResponse(err error) *web.Response {
+	status := http.StatusUnprocessableEntity
 	switch {
 	case errors.Is(err, ErrNotFound):
-		return web.Abortf(http.StatusNotFound, "%s", err.Error())
+		status = http.StatusNotFound
 	case errors.Is(err, ErrGridCapacityFull), errors.Is(err, ErrSpotlightLifetimeTaken), errors.Is(err, ErrConflict):
-		return web.Abortf(http.StatusConflict, "%s", err.Error())
+		status = http.StatusConflict
 	case errors.Is(err, ErrInvalidConfig):
-		return web.Abortf(http.StatusServiceUnavailable, "%s", err.Error())
-	default:
-		return web.Abortf(http.StatusUnprocessableEntity, "%s", err.Error())
+		status = http.StatusServiceUnavailable
 	}
+	return web.JSON(map[string]any{"message": err.Error()}).WithStatus(status)
 }

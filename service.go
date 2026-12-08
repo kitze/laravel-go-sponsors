@@ -122,6 +122,8 @@ func (s *Service) Register(app *laravel.Registrar) error {
 	}
 	cfg.PolarMonthlyProductID = strings.TrimSpace(env.String("SPONSORS_POLAR_MONTHLY_PRODUCT_ID", ""))
 	cfg.PolarYearlyProductID = strings.TrimSpace(env.String("SPONSORS_POLAR_YEARLY_PRODUCT_ID", ""))
+	cfg.PolarMonthlyCheckoutURL = strings.TrimSpace(env.String("SPONSORS_POLAR_MONTHLY_CHECKOUT_URL", ""))
+	cfg.PolarYearlyCheckoutURL = strings.TrimSpace(env.String("SPONSORS_POLAR_YEARLY_CHECKOUT_URL", ""))
 	if netURL := strings.TrimSpace(env.String("SPONSORS_NETWORK_CHECKOUT_URL", "")); netURL != "" {
 		cfg.NetworkCheckoutURL = netURL
 	}

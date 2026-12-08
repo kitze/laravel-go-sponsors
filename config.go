@@ -111,6 +111,16 @@ type Config struct {
 	// Env: SPONSORS_POLAR_YEARLY_PRODUCT_ID
 	PolarYearlyProductID string
 
+	// PolarMonthlyCheckoutURL is an optional direct Polar Checkout Link (https://buy.polar.sh/polar_cl_...)
+	// for monthly sponsorship, used when server-side Polar API sessions are not configured.
+	// Env: SPONSORS_POLAR_MONTHLY_CHECKOUT_URL
+	PolarMonthlyCheckoutURL string
+
+	// PolarYearlyCheckoutURL is an optional direct Polar Checkout Link (https://buy.polar.sh/polar_cl_...)
+	// for yearly sponsorship, used when server-side Polar API sessions are not configured.
+	// Env: SPONSORS_POLAR_YEARLY_CHECKOUT_URL
+	PolarYearlyCheckoutURL string
+
 	// NetworkCheckoutURL is the URL for sponsoring across all of Kitze's projects (default https://www.kitze.io/sponsors).
 	// Env: SPONSORS_NETWORK_CHECKOUT_URL
 	NetworkCheckoutURL string

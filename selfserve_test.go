@@ -110,3 +110,31 @@ func TestSelfServeCheckoutPolarActivationAndCreativeSetup(t *testing.T) {
 		t.Fatalf("unexpected live sponsor item: %+v", item)
 	}
 }
+
+func TestStartSiteCheckoutFallsBackToPolarCheckoutLink(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SiteName = "EveryIcon"
+	cfg.SiteDomain = "everyicon.dev"
+	cfg.PolarYearlyProductID = "prod_yearly"
+	cfg.PolarYearlyCheckoutURL = "https://buy.polar.sh/polar_cl_yearly_test"
+	cfg.CreatePolarCheckout = func(context.Context, PolarCheckoutRequest) (PolarCheckoutResult, error) {
+		return PolarCheckoutResult{}, ErrInvalidConfig
+	}
+
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	resp, err := svc.StartSiteCheckout(context.Background(), SiteCheckoutRequest{
+		Interval: "yearly",
+		Email:    "founder@acme.dev",
+	})
+	if err != nil {
+		t.Fatalf("StartSiteCheckout fallback failed: %v", err)
+	}
+	want := "https://buy.polar.sh/polar_cl_yearly_test?customer_email=founder%40acme.dev"
+	if resp.CheckoutURL != want {
+		t.Fatalf("expected %q, got %q", want, resp.CheckoutURL)
+	}
+}

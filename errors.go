@@ -16,6 +16,7 @@ var (
 	ErrGridCapacityFull       = errors.New("sponsors: all grid sponsor slots are currently full")
 	ErrRefundRequired         = errors.New("sponsors: paid booking could not be fulfilled and requires a refund")
 	ErrConflict               = errors.New("sponsors: booking conflict")
+	ErrRateLimited            = errors.New("sponsors: rate limit exceeded")
 	ErrRemoteFeed             = errors.New("sponsors: remote sponsor feed error")
 	ErrStorage                = errors.New("sponsors: storage operation failed")
 )
@@ -133,6 +134,14 @@ func conflictError(msg string) error {
 		Kind:    ErrConflict,
 		Status:  http.StatusConflict,
 		Message: "Sponsor booking conflict: " + msg,
+	}
+}
+
+func rateLimitedError(msg string) error {
+	return &Error{
+		Kind:    ErrRateLimited,
+		Status:  http.StatusTooManyRequests,
+		Message: "Sponsor rate limit exceeded: " + msg,
 	}
 }
 

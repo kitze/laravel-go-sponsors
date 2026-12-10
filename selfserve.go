@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -117,25 +119,284 @@ func DefaultSitePerks(siteName string) []string {
 	}
 }
 
-// SignSetupToken generates a deterministic, tamper-proof HMAC-SHA256 token for a booking's setup page.
-func (s *Service) SignSetupToken(externalID string) string {
-	secret := strings.TrimSpace(s.Config().SetupSecret)
-	if secret == "" {
-		secret = "kitze-sponsors-setup-fallback-key"
+const (
+	setupTokenVersionV2         = "v2"
+	setupTokenVersionV2Checkout = "v2c"
+	maxCheckoutRateLimitIPs     = 10_000
+)
+
+type clientIPContextKey struct{}
+
+// WithClientIP attaches a client IP address to ctx for per-IP rate limiting in StartSiteCheckout.
+func WithClientIP(ctx context.Context, ip string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte("sponsor-setup:v1:" + strings.TrimSpace(externalID)))
-	return hex.EncodeToString(mac.Sum(nil))[:32]
+	return context.WithValue(ctx, clientIPContextKey{}, normalizeClientIP(ip))
 }
 
-// VerifySetupToken performs a constant-time HMAC verification for a booking's setup token.
+func normalizeClientIP(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(trimmed); err == nil && host != "" {
+		trimmed = host
+	}
+	trimmed = strings.Trim(trimmed, "[]")
+	if parsed := net.ParseIP(trimmed); parsed != nil {
+		return parsed.String()
+	}
+	return trimmed
+}
+
+func clientIPFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(clientIPContextKey{}).(string); ok && v != "" {
+		return v
+	}
+	if p, ok := ctx.(interface{ IP() string }); ok {
+		if ip := normalizeClientIP(p.IP()); ip != "" {
+			return ip
+		}
+	}
+	return ""
+}
+
+func canUpdateCreativeStatus(status string) bool {
+	return status == string(StatusPending) || status == string(StatusActive)
+}
+
+func formatUSDCents(cents int64) string {
+	sign := ""
+	if cents < 0 {
+		sign = "-"
+		cents = -cents
+	}
+	dollars := cents / 100
+	rem := cents % 100
+	if rem == 0 {
+		return fmt.Sprintf("%s$%d", sign, dollars)
+	}
+	return fmt.Sprintf("%s$%d.%02d", sign, dollars, rem)
+}
+
+func (s *Service) setupTokenTTL() time.Duration {
+	if ttl := s.Config().SetupTokenTTL; ttl > 0 {
+		return ttl
+	}
+	return DefaultSetupTokenTTL
+}
+
+func computeSetupTokenMAC(secret, version, externalID, checkoutID string, exp int64) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	if version == setupTokenVersionV2Checkout {
+		fmt.Fprintf(mac, "sponsor-setup:v2c:%d:%s:%d:%s:%d", len(externalID), externalID, len(checkoutID), checkoutID, exp)
+	} else {
+		fmt.Fprintf(mac, "sponsor-setup:v2:%d:%s:%d", len(externalID), externalID, exp)
+	}
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func parseSetupToken(token string) (version string, exp int64, sig string, ok bool) {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) != 3 {
+		return "", 0, "", false
+	}
+	version = parts[0]
+	if version != setupTokenVersionV2 && version != setupTokenVersionV2Checkout {
+		return "", 0, "", false
+	}
+	parsedExp, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || parsedExp <= 0 {
+		return "", 0, "", false
+	}
+	sig = parts[2]
+	if len(sig) != 64 {
+		return "", 0, "", false
+	}
+	return version, parsedExp, sig, true
+}
+
+// SignSetupToken generates a time-bound, tamper-proof HMAC-SHA256 v2 token (`v2.<unix-exp>.<hmac>`)
+// for a booking's setup page. Returns "" (fails closed) when SetupSecret or externalID is empty.
+func (s *Service) SignSetupToken(externalID string) string {
+	secret := strings.TrimSpace(s.Config().SetupSecret)
+	ext := strings.TrimSpace(externalID)
+	if secret == "" || ext == "" {
+		return ""
+	}
+	exp := s.now().Add(s.setupTokenTTL()).Unix()
+	sig := computeSetupTokenMAC(secret, setupTokenVersionV2, ext, "", exp)
+	return fmt.Sprintf("%s.%d.%s", setupTokenVersionV2, exp, sig)
+}
+
+// SignSetupTokenForCheckout generates a time-bound and checkout-bound HMAC-SHA256 token
+// (`v2c.<unix-exp>.<hmac>`) binding externalID, checkoutID, and expiration.
+// Returns "" (fails closed) when SetupSecret, externalID, or checkoutID is empty.
+func (s *Service) SignSetupTokenForCheckout(externalID, checkoutID string) string {
+	secret := strings.TrimSpace(s.Config().SetupSecret)
+	ext := strings.TrimSpace(externalID)
+	cid := strings.TrimSpace(checkoutID)
+	if secret == "" || ext == "" || cid == "" {
+		return ""
+	}
+	exp := s.now().Add(s.setupTokenTTL()).Unix()
+	sig := computeSetupTokenMAC(secret, setupTokenVersionV2Checkout, ext, cid, exp)
+	return fmt.Sprintf("%s.%d.%s", setupTokenVersionV2Checkout, exp, sig)
+}
+
+// VerifySetupToken performs constant-time HMAC and expiration verification for a v2 setup token.
+// Fails closed (returns false) when SetupSecret is empty, the token is expired, or the format is invalid.
 func (s *Service) VerifySetupToken(externalID, token string) bool {
-	trimmed := strings.TrimSpace(token)
-	if trimmed == "" || strings.TrimSpace(externalID) == "" {
+	secret := strings.TrimSpace(s.Config().SetupSecret)
+	ext := strings.TrimSpace(externalID)
+	if secret == "" || ext == "" {
 		return false
 	}
-	expected := s.SignSetupToken(externalID)
-	return hmac.Equal([]byte(expected), []byte(trimmed))
+	version, exp, sig, ok := parseSetupToken(token)
+	if !ok || version != setupTokenVersionV2 {
+		return false
+	}
+	if s.now().Unix() > exp {
+		return false
+	}
+	expected := computeSetupTokenMAC(secret, setupTokenVersionV2, ext, "", exp)
+	return hmac.Equal([]byte(expected), []byte(sig))
+}
+
+// VerifySetupTokenForCheckout performs constant-time HMAC and expiration verification for either
+// a checkout-bound (`v2c`) token (strictly requiring matching checkoutID) or a booking-bound (`v2`) token.
+// Fails closed when SetupSecret is empty or the token is expired or invalid.
+func (s *Service) VerifySetupTokenForCheckout(externalID, checkoutID, token string) bool {
+	secret := strings.TrimSpace(s.Config().SetupSecret)
+	ext := strings.TrimSpace(externalID)
+	if secret == "" || ext == "" {
+		return false
+	}
+	version, exp, sig, ok := parseSetupToken(token)
+	if !ok {
+		return false
+	}
+	if s.now().Unix() > exp {
+		return false
+	}
+	if version == setupTokenVersionV2 {
+		expected := computeSetupTokenMAC(secret, setupTokenVersionV2, ext, "", exp)
+		return hmac.Equal([]byte(expected), []byte(sig))
+	}
+	cid := strings.TrimSpace(checkoutID)
+	if cid == "" {
+		return false
+	}
+	expected := computeSetupTokenMAC(secret, setupTokenVersionV2Checkout, ext, cid, exp)
+	return hmac.Equal([]byte(expected), []byte(sig))
+}
+
+func (s *Service) verifyBookingSetupToken(ctx context.Context, externalID, token string) (*Sponsor, error) {
+	if strings.TrimSpace(s.Config().SetupSecret) == "" {
+		return nil, invalidConfigError("SetupSecret must be configured for setup tokens")
+	}
+	ext := strings.TrimSpace(externalID)
+	version, exp, _, ok := parseSetupToken(token)
+	if !ok || ext == "" || s.now().Unix() > exp {
+		return nil, invalidInputError("invalid or expired setup token")
+	}
+	if version == setupTokenVersionV2 {
+		if !s.VerifySetupToken(ext, token) {
+			return nil, invalidInputError("invalid or expired setup token")
+		}
+		booking, err := s.FindByExternalID(ctx, ext)
+		if err != nil {
+			return nil, err
+		}
+		if booking == nil {
+			return nil, notFoundError()
+		}
+		return booking, nil
+	}
+
+	booking, err := s.FindByExternalID(ctx, ext)
+	if err != nil {
+		return nil, err
+	}
+	if booking == nil || booking.PolarCheckoutID == nil || !s.VerifySetupTokenForCheckout(ext, *booking.PolarCheckoutID, token) {
+		return nil, invalidInputError("invalid or expired setup token")
+	}
+	return booking, nil
+}
+
+func (s *Service) allowCheckoutIP(ctx context.Context) error {
+	cfg := s.Config()
+	if cfg.DisableCheckoutRateLimit {
+		return nil
+	}
+	limit := cfg.CheckoutRateLimit
+	if limit <= 0 {
+		limit = DefaultCheckoutRateLimit
+	}
+	window := cfg.CheckoutRateWindow
+	if window <= 0 {
+		window = DefaultCheckoutRateWindow
+	}
+
+	key := clientIPFromContext(ctx)
+	if key == "" {
+		key = "_default"
+	}
+
+	now := s.now()
+	cutoff := now.Add(-window)
+
+	s.checkoutRLMu.Lock()
+	defer s.checkoutRLMu.Unlock()
+
+	if s.checkoutRL == nil {
+		s.checkoutRL = make(map[string][]time.Time)
+	}
+
+	entries := s.checkoutRL[key]
+	kept := entries[:0]
+	for _, ts := range entries {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= limit {
+		s.checkoutRL[key] = kept
+		return rateLimitedError("too many sponsor checkout attempts; please try again shortly")
+	}
+
+	if _, exists := s.checkoutRL[key]; !exists && len(s.checkoutRL) >= maxCheckoutRateLimitIPs {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, times := range s.checkoutRL {
+			pruned := times[:0]
+			for _, ts := range times {
+				if ts.After(cutoff) {
+					pruned = append(pruned, ts)
+				}
+			}
+			if len(pruned) == 0 {
+				delete(s.checkoutRL, k)
+				continue
+			}
+			s.checkoutRL[k] = pruned
+			last := pruned[len(pruned)-1]
+			if oldestKey == "" || last.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = last
+			}
+		}
+		if len(s.checkoutRL) >= maxCheckoutRateLimitIPs && oldestKey != "" {
+			delete(s.checkoutRL, oldestKey)
+		}
+	}
+
+	s.checkoutRL[key] = append(kept, now)
+	return nil
 }
 
 // UpdateCreative validates and updates a booking's sponsor-facing title, tagline, URL, logo, and badge.
@@ -178,6 +439,16 @@ func (s *Service) UpdateCreative(ctx context.Context, externalID string, input S
 	updater, ok := s.getStore().(CreativeUpdater)
 	if !ok {
 		return Sponsor{}, invalidConfigError("configured sponsor store does not support UpdateCreative")
+	}
+	booking, err := s.getStore().FindByExternalID(ctx, validExt)
+	if err != nil {
+		return Sponsor{}, err
+	}
+	if booking == nil {
+		return Sponsor{}, notFoundError()
+	}
+	if !canUpdateCreativeStatus(booking.Status) {
+		return Sponsor{}, conflictError(fmt.Sprintf("booking %q has status %q and cannot update creative", booking.ExternalID, booking.Status))
 	}
 	return updater.UpdateCreative(ctx, validExt, CreativeUpdate{
 		Name:    name,
@@ -254,8 +525,8 @@ func (s *Service) BuildPublicPayload(ctx context.Context, houseFallbacks []House
 			Interval:          IntervalYearly,
 			PriceCents:        yearlyTotalCents,
 			MonthlyEquivCents: yearlyMonthlyCents,
-			Label:             fmt.Sprintf("$%d/mo", yearlyMonthlyCents/100),
-			SubLabel:          fmt.Sprintf("Billed $%d yearly", yearlyTotalCents/100),
+			Label:             fmt.Sprintf("%s/mo", formatUSDCents(yearlyMonthlyCents)),
+			SubLabel:          fmt.Sprintf("Billed %s yearly", formatUSDCents(yearlyTotalCents)),
 			SavingsBadge:      savingsBadge,
 			Enabled:           yearlyReady,
 		},
@@ -263,7 +534,7 @@ func (s *Service) BuildPublicPayload(ctx context.Context, houseFallbacks []House
 			Interval:          IntervalMonthly,
 			PriceCents:        monthlyCents,
 			MonthlyEquivCents: monthlyCents,
-			Label:             fmt.Sprintf("$%d/mo", monthlyCents/100),
+			Label:             fmt.Sprintf("%s/mo", formatUSDCents(monthlyCents)),
 			SubLabel:          "Billed monthly · cancel anytime",
 			Enabled:           monthlyReady,
 		},
@@ -412,8 +683,12 @@ func directCheckoutURLWithEmail(rawURL, email string) (string, error) {
 		return "", invalidConfigError("invalid Polar checkout link URL")
 	}
 	if trimmedEmail := strings.TrimSpace(email); trimmedEmail != "" {
+		validEmail, err := validateEmail(trimmedEmail)
+		if err != nil {
+			return "", err
+		}
 		q := parsed.Query()
-		q.Set("customer_email", trimmedEmail)
+		q.Set("customer_email", validEmail)
 		parsed.RawQuery = q.Encode()
 	}
 	return parsed.String(), nil
@@ -423,11 +698,24 @@ func directCheckoutURLWithEmail(rawURL, email string) (string, error) {
 // that redirects straight to the self-serve ad setup page upon completion. When server-side Polar
 // API credentials are not yet active, it falls back seamlessly to a configured Polar Checkout Link.
 func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest) (SiteCheckoutResponse, error) {
+	if err := s.allowCheckoutIP(ctx); err != nil {
+		return SiteCheckoutResponse{}, err
+	}
+
 	cfg := s.Config()
 
 	interval, ok := ParseSponsorInterval(req.Interval)
 	if !ok {
 		return SiteCheckoutResponse{}, invalidInputError("interval must be 'monthly' or 'yearly'")
+	}
+
+	validatedEmail := ""
+	if trimmedEmail := strings.TrimSpace(req.Email); trimmedEmail != "" {
+		validEmail, err := validateEmail(trimmedEmail)
+		if err != nil {
+			return SiteCheckoutResponse{}, err
+		}
+		validatedEmail = validEmail
 	}
 
 	var productID string
@@ -454,13 +742,17 @@ func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest
 
 	if cfg.CreatePolarCheckout == nil || productID == "" {
 		if directCheckoutURL != "" {
-			checkoutURL, err := directCheckoutURLWithEmail(directCheckoutURL, req.Email)
+			checkoutURL, err := directCheckoutURLWithEmail(directCheckoutURL, validatedEmail)
 			if err != nil {
 				return SiteCheckoutResponse{}, err
 			}
 			return SiteCheckoutResponse{CheckoutURL: checkoutURL}, nil
 		}
 		return SiteCheckoutResponse{}, invalidConfigError(fmt.Sprintf("Polar checkout is not configured for %s sponsorship", interval))
+	}
+
+	if strings.TrimSpace(cfg.SetupSecret) == "" {
+		return SiteCheckoutResponse{}, invalidConfigError("SetupSecret must be configured for self-serve checkout")
 	}
 
 	siteURL := strings.TrimRight(strings.TrimSpace(cfg.SiteURL), "/")
@@ -484,7 +776,7 @@ func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest
 		placeholderURL,
 	)
 	bookingInput.Badge = PendingSetupBadge
-	bookingInput.OwnerEmail = strings.TrimSpace(req.Email)
+	bookingInput.OwnerEmail = validatedEmail
 	bookingInput.ExpectedAmountCents = &expectedCents
 
 	booking, err := s.CreatePendingBooking(ctx, bookingInput)
@@ -493,6 +785,10 @@ func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest
 	}
 
 	token := s.SignSetupToken(booking.ExternalID)
+	if token == "" {
+		_, _ = s.CancelBooking(ctx, booking.ExternalID)
+		return SiteCheckoutResponse{}, invalidConfigError("SetupSecret must be configured for self-serve checkout")
+	}
 	setupPath := strings.TrimSpace(cfg.SetupPath)
 	if setupPath == "" {
 		setupPath = "/sponsors/setup"
@@ -507,7 +803,7 @@ func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest
 
 	session, err := cfg.CreatePolarCheckout(ctx, PolarCheckoutRequest{
 		ProductID:     productID,
-		CustomerEmail: strings.TrimSpace(req.Email),
+		CustomerEmail: validatedEmail,
 		SuccessURL:    successURL,
 		BookingID:     booking.ExternalID,
 		Interval:      interval,
@@ -521,7 +817,7 @@ func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest
 	if err != nil {
 		_, _ = s.CancelBooking(ctx, booking.ExternalID)
 		if errors.Is(err, ErrInvalidConfig) && directCheckoutURL != "" {
-			checkoutURL, linkErr := directCheckoutURLWithEmail(directCheckoutURL, req.Email)
+			checkoutURL, linkErr := directCheckoutURLWithEmail(directCheckoutURL, validatedEmail)
 			if linkErr == nil {
 				return SiteCheckoutResponse{CheckoutURL: checkoutURL}, nil
 			}
@@ -529,9 +825,17 @@ func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest
 		return SiteCheckoutResponse{}, err
 	}
 
-	if strings.TrimSpace(session.CheckoutID) != "" {
-		if err := s.AttachCheckoutID(ctx, booking.ExternalID, session.CheckoutID); err != nil {
+	if checkoutID := strings.TrimSpace(session.CheckoutID); checkoutID != "" {
+		if err := s.AttachCheckoutID(ctx, booking.ExternalID, checkoutID); err != nil {
 			return SiteCheckoutResponse{}, err
+		}
+		if checkoutToken := s.SignSetupTokenForCheckout(booking.ExternalID, checkoutID); checkoutToken != "" {
+			setupBase = fmt.Sprintf("%s%s?booking=%s&token=%s",
+				siteURL,
+				setupPath,
+				url.QueryEscape(booking.ExternalID),
+				url.QueryEscape(checkoutToken),
+			)
 		}
 	}
 
@@ -545,25 +849,29 @@ func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest
 // GetSetupState fetches the booking for the post-checkout ad setup page, verifying the HMAC setup token
 // and optionally polling Polar checkout verification if payment just completed before webhook delivery.
 func (s *Service) GetSetupState(ctx context.Context, externalID, token, checkoutID string) (SetupStateResponse, error) {
-	if !s.VerifySetupToken(externalID, token) {
-		return SetupStateResponse{}, invalidInputError("invalid or expired setup token")
-	}
-
-	booking, err := s.FindByExternalID(ctx, externalID)
+	booking, err := s.verifyBookingSetupToken(ctx, externalID, token)
 	if err != nil {
 		return SetupStateResponse{}, err
-	}
-	if booking == nil {
-		return SetupStateResponse{}, notFoundError()
 	}
 
 	cfg := s.Config()
 	if booking.Status == string(StatusPending) && cfg.VerifyPolarCheckout != nil {
 		cid := strings.TrimSpace(checkoutID)
-		if cid == "" && booking.PolarCheckoutID != nil {
-			cid = strings.TrimSpace(*booking.PolarCheckoutID)
+		if cid == "{CHECKOUT_ID}" {
+			cid = ""
 		}
-		if cid != "" && cid != "{CHECKOUT_ID}" {
+		storedCID := ""
+		if booking.PolarCheckoutID != nil {
+			storedCID = strings.TrimSpace(*booking.PolarCheckoutID)
+		}
+		if storedCID != "" {
+			if cid == "" {
+				cid = storedCID
+			} else if cid != storedCID {
+				return SetupStateResponse{}, invalidInputError("checkout_id does not match booking")
+			}
+		}
+		if cid != "" {
 			if ver, err := cfg.VerifyPolarCheckout(ctx, cid); err == nil && ver.Paid && ver.OrderID != "" {
 				if activated, err := s.ActivatePaid(ctx, booking.ExternalID, ver.OrderID, ver.PaidAmountCents); err == nil {
 					booking = &activated
@@ -577,11 +885,12 @@ func (s *Service) GetSetupState(ctx context.Context, externalID, token, checkout
 
 // SaveSetupCreative verifies the setup token and updates the booking's sponsor ad creative.
 func (s *Service) SaveSetupCreative(ctx context.Context, externalID, token string, input SetupCreativeInput) (SetupStateResponse, error) {
-	if !s.VerifySetupToken(externalID, token) {
-		return SetupStateResponse{}, invalidInputError("invalid or expired setup token")
+	booking, err := s.verifyBookingSetupToken(ctx, externalID, token)
+	if err != nil {
+		return SetupStateResponse{}, err
 	}
 
-	updated, err := s.UpdateCreative(ctx, externalID, input)
+	updated, err := s.UpdateCreative(ctx, booking.ExternalID, input)
 	if err != nil {
 		return SetupStateResponse{}, err
 	}
@@ -667,7 +976,12 @@ func (s *Service) CreateCheckoutHandler() web.Handler {
 		if err := r.BindInto(&req); err != nil {
 			return web.Abortf(http.StatusUnprocessableEntity, "Invalid checkout request.")
 		}
-		resp, err := s.StartSiteCheckout(r, req)
+		clientIP := normalizeClientIP(r.IP())
+		if clientIP == "" && r.Request != nil {
+			clientIP = normalizeClientIP(r.RemoteAddr)
+		}
+		ctx := WithClientIP(r, clientIP)
+		resp, err := s.StartSiteCheckout(ctx, req)
 		if err != nil {
 			return sponsorErrorResponse(err)
 		}
@@ -717,6 +1031,8 @@ func sponsorErrorResponse(err error) *web.Response {
 		status = http.StatusNotFound
 	case errors.Is(err, ErrGridCapacityFull), errors.Is(err, ErrSpotlightLifetimeTaken), errors.Is(err, ErrConflict):
 		status = http.StatusConflict
+	case errors.Is(err, ErrRateLimited):
+		status = http.StatusTooManyRequests
 	case errors.Is(err, ErrInvalidConfig):
 		status = http.StatusServiceUnavailable
 	}

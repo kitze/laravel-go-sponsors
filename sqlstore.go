@@ -183,8 +183,49 @@ func (s *SQLStore) ActivatePaid(ctx context.Context, externalID, polarOrderID st
 			return invalidInputError(err.Error())
 		}
 
-		if _, err := db.Exec(txCtx, `update sponsor_inventory_locks set version = version + 1 where lock_key = ?`, string(placement)); err != nil {
+		if err := s.acquireInventoryLock(txCtx, placement); err != nil {
 			return err
+		}
+
+		// Re-check order and booking state after acquiring the placement lock so Postgres
+		// READ COMMITTED transactions cannot act on a stale pre-lock snapshot.
+		if byOrder, err := s.FindByOrderID(txCtx, polarOrderID); err != nil {
+			return err
+		} else if byOrder != nil {
+			if byOrder.ExternalID != externalID {
+				return conflictError("polar_order_id is already bound to a different booking")
+			}
+			if byOrder.Status == string(StatusRefundRequired) {
+				if byOrder.PaidAmountCents != nil && *byOrder.PaidAmountCents == paidAmountCents {
+					return refundRequiredError("booking is already marked refund_required for this order")
+				}
+				return conflictError("polar_order_id replay has mismatched paid_amount_cents")
+			}
+			if isMatchingPaidReplay(byOrder, polarOrderID, paidAmountCents) {
+				out = *byOrder
+				return nil
+			}
+			return conflictError("polar_order_id replay does not match committed status or payment amount")
+		}
+		booking, err = s.FindByExternalID(txCtx, externalID)
+		if err != nil {
+			return err
+		}
+		if booking == nil {
+			return notFoundError()
+		}
+		if booking.Status == string(StatusActive) {
+			if isMatchingPaidReplay(booking, polarOrderID, paidAmountCents) {
+				out = *booking
+				return nil
+			}
+			return conflictError("booking is already active under a different order")
+		}
+		if booking.Status != string(StatusPending) {
+			return conflictError(fmt.Sprintf("booking %q has status %q and cannot be activated", booking.ExternalID, booking.Status))
+		}
+		if booking.ExpectedAmountCents != nil && paidAmountCents < *booking.ExpectedAmountCents {
+			return underpaymentError(*booking.ExpectedAmountCents, paidAmountCents)
 		}
 
 		var startsAt int64
@@ -197,11 +238,15 @@ func (s *SQLStore) ActivatePaid(ctx context.Context, externalID, polarOrderID st
 				return err
 			}
 			if lifetimeTaken {
-				if _, err := db.Exec(txCtx,
-					`update sponsors set status = ?, polar_order_id = ?, paid_amount_cents = ?, updated_at = ? where external_id = ?`,
-					string(StatusRefundRequired), polarOrderID, paidAmountCents, now.UTC(), externalID,
-				); err != nil {
+				res, err := db.Exec(txCtx,
+					`update sponsors set status = ?, polar_order_id = ?, paid_amount_cents = ?, updated_at = ? where external_id = ? and status = ?`,
+					string(StatusRefundRequired), polarOrderID, paidAmountCents, now.UTC(), externalID, string(StatusPending),
+				)
+				if err != nil {
 					return err
+				}
+				if affected, err := res.RowsAffected(); err == nil && affected != 1 {
+					return conflictError(fmt.Sprintf("booking %q is no longer pending", externalID))
 				}
 				return refundRequiredError("spotlight lifetime lock already active")
 			}
@@ -212,11 +257,15 @@ func (s *SQLStore) ActivatePaid(ctx context.Context, externalID, polarOrderID st
 				return err
 			}
 			if maxGridSlots <= 0 || activeCount >= maxGridSlots {
-				if _, err := db.Exec(txCtx,
-					`update sponsors set status = ?, polar_order_id = ?, paid_amount_cents = ?, updated_at = ? where external_id = ?`,
-					string(StatusRefundRequired), polarOrderID, paidAmountCents, now.UTC(), externalID,
-				); err != nil {
+				res, err := db.Exec(txCtx,
+					`update sponsors set status = ?, polar_order_id = ?, paid_amount_cents = ?, updated_at = ? where external_id = ? and status = ?`,
+					string(StatusRefundRequired), polarOrderID, paidAmountCents, now.UTC(), externalID, string(StatusPending),
+				)
+				if err != nil {
 					return err
+				}
+				if affected, err := res.RowsAffected(); err == nil && affected != 1 {
+					return conflictError(fmt.Sprintf("booking %q is no longer pending", externalID))
 				}
 				return refundRequiredError("grid capacity is full")
 			}
@@ -228,13 +277,17 @@ func (s *SQLStore) ActivatePaid(ctx context.Context, externalID, polarOrderID st
 			endsAt = &e
 		}
 
-		if _, err := db.Exec(txCtx,
+		res, err := db.Exec(txCtx,
 			`update sponsors
 			 set status = ?, polar_order_id = ?, paid_amount_cents = ?, starts_at = ?, ends_at = ?, updated_at = ?
-			 where external_id = ?`,
-			string(StatusActive), polarOrderID, paidAmountCents, startsAt, endsAt, now.UTC(), externalID,
-		); err != nil {
+			 where external_id = ? and status = ?`,
+			string(StatusActive), polarOrderID, paidAmountCents, startsAt, endsAt, now.UTC(), externalID, string(StatusPending),
+		)
+		if err != nil {
 			return err
+		}
+		if affected, err := res.RowsAffected(); err == nil && affected != 1 {
+			return conflictError(fmt.Sprintf("booking %q is no longer pending", externalID))
 		}
 		updated, err := s.FindByExternalID(txCtx, externalID)
 		if err != nil {
@@ -273,8 +326,19 @@ func (s *SQLStore) ActivateComplimentary(ctx context.Context, externalID string,
 			return invalidInputError(err.Error())
 		}
 
-		if _, err := db.Exec(txCtx, `update sponsor_inventory_locks set version = version + 1 where lock_key = ?`, string(placement)); err != nil {
+		if err := s.acquireInventoryLock(txCtx, placement); err != nil {
 			return err
+		}
+
+		booking, err = s.FindByExternalID(txCtx, externalID)
+		if err != nil {
+			return err
+		}
+		if booking == nil {
+			return notFoundError()
+		}
+		if booking.Status != string(StatusPending) {
+			return conflictError(fmt.Sprintf("booking %q has status %q and cannot be activated", booking.ExternalID, booking.Status))
 		}
 
 		var startsAt int64
@@ -303,11 +367,15 @@ func (s *SQLStore) ActivateComplimentary(ctx context.Context, externalID string,
 			e := startsAt + int64(*days)*secondsPerDay
 			endsAt = &e
 		}
-		if _, err := db.Exec(txCtx,
-			`update sponsors set status = ?, starts_at = ?, ends_at = ?, updated_at = ? where external_id = ?`,
-			string(StatusActive), startsAt, endsAt, now.UTC(), externalID,
-		); err != nil {
+		res, err := db.Exec(txCtx,
+			`update sponsors set status = ?, starts_at = ?, ends_at = ?, updated_at = ? where external_id = ? and status = ?`,
+			string(StatusActive), startsAt, endsAt, now.UTC(), externalID, string(StatusPending),
+		)
+		if err != nil {
 			return err
+		}
+		if affected, err := res.RowsAffected(); err == nil && affected != 1 {
+			return conflictError(fmt.Sprintf("booking %q is no longer pending", externalID))
 		}
 		updated, err := s.FindByExternalID(txCtx, externalID)
 		if err != nil {
@@ -317,6 +385,47 @@ func (s *SQLStore) ActivateComplimentary(ctx context.Context, externalID string,
 		return nil
 	})
 	return out, err
+}
+
+func (s *SQLStore) acquireInventoryLock(ctx context.Context, placement Placement) error {
+	res, err := db.Exec(ctx, `update sponsor_inventory_locks set version = version + 1 where lock_key = ?`, string(placement))
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return storageError(err)
+	}
+	if affected == 1 {
+		return nil
+	}
+	if affected > 1 {
+		return storageError(fmt.Errorf("sponsor_inventory_locks updated %d rows for %q, expected 1", affected, placement))
+	}
+
+	insertSQL := `insert into sponsor_inventory_locks (lock_key, version) values (?, 0) on conflict (lock_key) do nothing`
+	if conn := db.From(ctx); conn != nil {
+		switch conn.Dialect() {
+		case db.MySQL, db.MariaDB:
+			insertSQL = `insert ignore into sponsor_inventory_locks (lock_key, version) values (?, 0)`
+		}
+	}
+	if _, err := db.Exec(ctx, insertSQL, string(placement)); err != nil {
+		return err
+	}
+
+	res, err = db.Exec(ctx, `update sponsor_inventory_locks set version = version + 1 where lock_key = ?`, string(placement))
+	if err != nil {
+		return err
+	}
+	affected, err = res.RowsAffected()
+	if err != nil {
+		return storageError(err)
+	}
+	if affected != 1 {
+		return storageError(fmt.Errorf("failed to acquire sponsor_inventory_locks row for %q (affected=%d)", placement, affected))
+	}
+	return nil
 }
 
 func (s *SQLStore) UpdateCreative(ctx context.Context, externalID string, update CreativeUpdate, now time.Time) (Sponsor, error) {
@@ -329,11 +438,18 @@ func (s *SQLStore) UpdateCreative(ctx context.Context, externalID string, update
 		if rec == nil {
 			return notFoundError()
 		}
-		if _, err := db.Exec(txCtx,
-			`update sponsors set name = ?, tagline = ?, url = ?, logo_url = ?, badge = ?, updated_at = ? where external_id = ?`,
-			update.Name, update.Tagline, update.URL, update.LogoURL, update.Badge, now.UTC(), externalID,
-		); err != nil {
+		if !canUpdateCreativeStatus(rec.Status) {
+			return conflictError(fmt.Sprintf("booking %q has status %q and cannot update creative", rec.ExternalID, rec.Status))
+		}
+		res, err := db.Exec(txCtx,
+			`update sponsors set name = ?, tagline = ?, url = ?, logo_url = ?, badge = ?, updated_at = ? where external_id = ? and status in (?, ?)`,
+			update.Name, update.Tagline, update.URL, update.LogoURL, update.Badge, now.UTC(), externalID, string(StatusPending), string(StatusActive),
+		)
+		if err != nil {
 			return err
+		}
+		if affected, err := res.RowsAffected(); err == nil && affected != 1 {
+			return conflictError(fmt.Sprintf("booking %q cannot update creative in its current status", externalID))
 		}
 		updated, err := s.FindByExternalID(txCtx, externalID)
 		if err != nil {

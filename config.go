@@ -22,6 +22,10 @@ const (
 	DefaultSiteMonthlyPriceCents       int64 = 9_900
 	DefaultSiteYearlyMonthlyPriceCents int64 = 6_900
 	DefaultSiteYearlyTotalCents        int64 = 82_800
+
+	DefaultSetupTokenTTL      = 7 * 24 * time.Hour
+	DefaultCheckoutRateLimit  = 10
+	DefaultCheckoutRateWindow = time.Minute
 )
 
 // PolarCheckoutRequest carries the payload needed by an app's Polar client to open a checkout session.
@@ -126,8 +130,23 @@ type Config struct {
 	NetworkCheckoutURL string
 
 	// SetupSecret signs stateless HMAC setup tokens for post-checkout ad configuration.
+	// Required for self-serve checkout and setup endpoints (fails closed when empty).
 	// Env: SPONSORS_SETUP_SECRET (fallback: APP_KEY)
 	SetupSecret string
+
+	// SetupTokenTTL controls how long signed setup tokens remain valid (default 7 days when <= 0).
+	SetupTokenTTL time.Duration
+
+	// CheckoutRateLimit sets the maximum StartSiteCheckout attempts per IP per CheckoutRateWindow
+	// (default 10 when <= 0).
+	CheckoutRateLimit int
+
+	// CheckoutRateWindow sets the sliding window duration for per-IP checkout rate limiting
+	// (default 1 minute when <= 0).
+	CheckoutRateWindow time.Duration
+
+	// DisableCheckoutRateLimit disables the built-in per-IP rate limiter on StartSiteCheckout.
+	DisableCheckoutRateLimit bool
 
 	// Perks lists the single-site sponsorship perks displayed inside the sponsor checkout dialog.
 	Perks []string

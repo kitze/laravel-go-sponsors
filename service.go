@@ -16,6 +16,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"sort"
 	"strconv"
@@ -69,6 +70,9 @@ type Service struct {
 	feedMu      sync.Mutex
 	feedCache   map[string]*cachedFeedEntry
 	feedFlights map[string]*feedFlight
+
+	checkoutRLMu sync.Mutex
+	checkoutRL   map[string][]time.Time
 }
 
 // New creates a sponsors laravel.Package for registration in laravel.Options.Packages.
@@ -1132,20 +1136,29 @@ func sanitizeOptionalText(raw string, maxChars int) string {
 func validateEmail(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len(trimmed) > maxEmailBytes {
-		return "", invalidInputError("owner_email must be a valid email address")
+		return "", invalidInputError("email must be a valid email address")
 	}
 	for i := 0; i < len(trimmed); i++ {
 		b := trimmed[i]
 		if b <= 0x20 || b == 0x7f {
-			return "", invalidInputError("owner_email must be a valid email address")
+			return "", invalidInputError("email must be a valid email address")
 		}
 	}
 	local, domain, ok := strings.Cut(trimmed, "@")
 	if !ok {
-		return "", invalidInputError("owner_email must contain '@'")
+		return "", invalidInputError("email must contain '@'")
 	}
 	if local == "" || domain == "" || strings.ContainsRune(domain, '@') || !strings.ContainsRune(domain, '.') {
-		return "", invalidInputError("owner_email must be a valid email address")
+		return "", invalidInputError("email must be a valid email address")
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if label == "" {
+			return "", invalidInputError("email must be a valid email address")
+		}
+	}
+	parsed, err := mail.ParseAddress(trimmed)
+	if err != nil || parsed.Name != "" || parsed.Address != trimmed {
+		return "", invalidInputError("email must be a valid email address")
 	}
 	return trimmed, nil
 }

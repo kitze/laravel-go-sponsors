@@ -545,6 +545,9 @@ func (m *MemoryStore) UpdateCreative(_ context.Context, externalID string, updat
 		return Sponsor{}, notFoundError()
 	}
 	rec := m.byID[id]
+	if !canUpdateCreativeStatus(rec.Status) {
+		return Sponsor{}, conflictError(fmt.Sprintf("booking %q has status %q and cannot update creative", rec.ExternalID, rec.Status))
+	}
 	rec.Name = update.Name
 	rec.Tagline = update.Tagline
 	rec.URL = update.URL

@@ -146,6 +146,13 @@ func KitzeProducts(excludeDomains ...string) []HouseSponsor {
 			url:     "https://everyicon.dev",
 			logoURL: "https://everyicon.dev/icon-512.png",
 		},
+		{
+			id:      "kitze-pawsome",
+			name:    "Pawsome",
+			tagline: "Visual search across 500+ GitHub awesome lists & 140,000+ tools.",
+			url:     "https://pawsome.to",
+			logoURL: "https://pawsome.to/icon-512.png",
+		},
 	}
 
 	out := make([]HouseSponsor, 0, len(catalog))

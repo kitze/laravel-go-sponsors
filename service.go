@@ -452,6 +452,9 @@ func (s *Service) ActiveSlots(ctx context.Context, houseFallbacks []HouseSponsor
 
 	for i := range live {
 		sp := live[i]
+		if isPendingSetupPlaceholder(sp) {
+			continue
+		}
 		placement, ok := sp.ParsedPlacement()
 		if !ok {
 			continue
@@ -583,8 +586,13 @@ func (s *Service) FetchRemoteFeed(ctx context.Context) ([]RemoteSponsor, error) 
 	sum := sha256.Sum256([]byte(urlStr))
 	cacheKey := "sponsors:remote_feed:v2:" + hex.EncodeToString(sum[:])
 
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+
 	if cfg.RemoteCacheTTLSecs <= 0 {
-		return s.fetchRemoteFeedUpstream(ctx, urlStr)
+		return s.fetchRemoteFeedUpstream(baseCtx, urlStr)
 	}
 
 	now := s.now()
@@ -594,11 +602,11 @@ func (s *Service) FetchRemoteFeed(ctx context.Context) ([]RemoteSponsor, error) 
 		s.feedMu.Unlock()
 		return out, nil
 	}
+	staleEntry := s.feedCache[cacheKey]
 	flight, inFlight := s.feedFlights[cacheKey]
 	if !inFlight {
 		flight = &feedFlight{done: make(chan struct{})}
 		s.feedFlights[cacheKey] = flight
-		staleEntry := s.feedCache[cacheKey]
 		s.feedMu.Unlock()
 
 		s.mu.RLock()
@@ -610,10 +618,6 @@ func (s *Service) FetchRemoteFeed(ctx context.Context) ([]RemoteSponsor, error) 
 
 		// Detach the shared single-flight fetch from the leader's request cancellation
 		// so one caller with a short deadline cannot poison concurrent waiters.
-		baseCtx := ctx
-		if baseCtx == nil {
-			baseCtx = context.Background()
-		}
 		go func() {
 			fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), timeout)
 			defer cancel()
@@ -657,7 +661,10 @@ func (s *Service) FetchRemoteFeed(ctx context.Context) ([]RemoteSponsor, error) 
 			return nil, flight.err
 		}
 		return cloneRemoteSponsors(flight.items), nil
-	case <-ctx.Done():
+	case <-baseCtx.Done():
+		if staleEntry != nil && cfg.RemoteStaleTTLSecs > 0 && s.now().Before(staleEntry.staleUntil) {
+			return cloneRemoteSponsors(staleEntry.items), nil
+		}
 		return nil, remoteFeedError("context canceled while waiting for remote feed")
 	}
 }
@@ -783,35 +790,34 @@ func (s *Service) fetchRemoteFeedUpstream(ctx context.Context, feedURL string) (
 	return sanitized, nil
 }
 
+func decodeFeedList(raw json.RawMessage) ([]json.RawMessage, error) {
+	var list []json.RawMessage
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, err
+	}
+	if list == nil {
+		return nil, errors.New("feed collection must be an array")
+	}
+	return list, nil
+}
+
 func decodeRemoteFeedEnvelope(body []byte) ([]json.RawMessage, error) {
 	trimmed := strings.TrimSpace(string(body))
 	if trimmed == "" {
 		return nil, errors.New("empty body")
 	}
 	if strings.HasPrefix(trimmed, "[") {
-		var list []json.RawMessage
-		if err := json.Unmarshal(body, &list); err != nil {
-			return nil, err
-		}
-		return list, nil
+		return decodeFeedList(body)
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return nil, err
 	}
 	if rawList, ok := obj["sponsors"]; ok {
-		var list []json.RawMessage
-		if err := json.Unmarshal(rawList, &list); err != nil {
-			return nil, err
-		}
-		return list, nil
+		return decodeFeedList(rawList)
 	}
 	if rawList, ok := obj["data"]; ok {
-		var list []json.RawMessage
-		if err := json.Unmarshal(rawList, &list); err != nil {
-			return nil, err
-		}
-		return list, nil
+		return decodeFeedList(rawList)
 	}
 	return nil, errors.New("missing sponsors or data array")
 }

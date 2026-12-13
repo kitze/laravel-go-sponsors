@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -331,6 +332,7 @@ func TestSetupTokenTimeBoundAndCheckoutBoundVerification(t *testing.T) {
 func TestGetSetupStateRequiresMatchingPolarCheckoutID(t *testing.T) {
 	var verifiedIDs []string
 	cfg := DefaultConfig()
+	cfg.SiteDomain = "everyicon.dev"
 	cfg.SetupSecret = "secret-key"
 	cfg.PolarMonthlyProductID = "prod_m"
 	cfg.CreatePolarCheckout = func(context.Context, PolarCheckoutRequest) (PolarCheckoutResult, error) {
@@ -499,12 +501,13 @@ func TestStartSiteCheckoutRateLimitEmailValidationAndFractionalPlanLabels(t *tes
 		t.Fatalf("NewService: %v", err)
 	}
 
-	// M5: Fractional dollar prices are formatted accurately instead of integer-truncated!
+	// M5: Fractional dollar prices are formatted accurately instead of integer-truncated,
+	// and yearly monthly-equivalent is derived from the authoritative YearlyTotalCents (83750 / 12 = 6979.16 -> $69.79/mo).
 	payload := svc.BuildPublicPayload(context.Background(), nil)
 	if len(payload.Plans) != 2 {
 		t.Fatalf("expected 2 plans, got %d", len(payload.Plans))
 	}
-	if payload.Plans[0].Label != "$69.75/mo" || payload.Plans[0].SubLabel != "Billed $837.50 yearly" {
+	if payload.Plans[0].Label != "$69.79/mo" || payload.Plans[0].SubLabel != "Billed $837.50 yearly" {
 		t.Fatalf("unexpected yearly fractional plan labels: %+v", payload.Plans[0])
 	}
 	if payload.Plans[1].Label != "$99.50/mo" {
@@ -562,5 +565,625 @@ func TestStartSiteCheckoutRateLimitEmailValidationAndFractionalPlanLabels(t *tes
 	setNow(now.Add(61 * time.Second))
 	if _, err := svc.StartSiteCheckout(ip1, SiteCheckoutRequest{Interval: "yearly"}); err != nil {
 		t.Fatalf("checkout ip1 after window reset failed: %v", err)
+	}
+}
+
+type faultInjectStore struct {
+	*MemoryStore
+	findByCheckoutErr   error
+	listLiveActiveErr   error
+	gridAvailabilityErr error
+	attachCheckoutErr   error
+	cancelBookingErr    error
+	cancelSawCanceled   bool
+}
+
+func (f *faultInjectStore) FindByCheckoutID(ctx context.Context, polarCheckoutID string) (*Sponsor, error) {
+	if f.findByCheckoutErr != nil {
+		return nil, f.findByCheckoutErr
+	}
+	return f.MemoryStore.FindByCheckoutID(ctx, polarCheckoutID)
+}
+
+func (f *faultInjectStore) ListLiveActive(ctx context.Context, now time.Time) ([]Sponsor, error) {
+	if f.listLiveActiveErr != nil {
+		return nil, f.listLiveActiveErr
+	}
+	return f.MemoryStore.ListLiveActive(ctx, now)
+}
+
+func (f *faultInjectStore) GridAvailability(ctx context.Context, maxGridSlots int, now time.Time) (GridAvailability, error) {
+	if f.gridAvailabilityErr != nil {
+		return GridAvailability{}, f.gridAvailabilityErr
+	}
+	return f.MemoryStore.GridAvailability(ctx, maxGridSlots, now)
+}
+
+func (f *faultInjectStore) AttachCheckoutID(ctx context.Context, externalID, polarCheckoutID string, now time.Time) error {
+	if f.attachCheckoutErr != nil {
+		return f.attachCheckoutErr
+	}
+	return f.MemoryStore.AttachCheckoutID(ctx, externalID, polarCheckoutID, now)
+}
+
+func (f *faultInjectStore) CancelBooking(ctx context.Context, externalID string, now time.Time) (Sponsor, error) {
+	if ctx.Err() != nil {
+		f.cancelSawCanceled = true
+	}
+	if f.cancelBookingErr != nil {
+		return Sponsor{}, f.cancelBookingErr
+	}
+	return f.MemoryStore.CancelBooking(ctx, externalID, now)
+}
+
+// storeWithoutCreativeUpdater intentionally implements Store but NOT CreativeUpdater.
+type storeWithoutCreativeUpdater struct {
+	inner Store
+}
+
+func (w *storeWithoutCreativeUpdater) CreatePending(ctx context.Context, r Sponsor) (Sponsor, error) {
+	return w.inner.CreatePending(ctx, r)
+}
+func (w *storeWithoutCreativeUpdater) AttachCheckoutID(ctx context.Context, ext, cid string, now time.Time) error {
+	return w.inner.AttachCheckoutID(ctx, ext, cid, now)
+}
+func (w *storeWithoutCreativeUpdater) ActivatePaid(ctx context.Context, ext, oid string, paid int64, maxGrid int, now time.Time) (Sponsor, error) {
+	return w.inner.ActivatePaid(ctx, ext, oid, paid, maxGrid, now)
+}
+func (w *storeWithoutCreativeUpdater) ActivateComplimentary(ctx context.Context, ext string, maxGrid int, now time.Time) (Sponsor, error) {
+	return w.inner.ActivateComplimentary(ctx, ext, maxGrid, now)
+}
+func (w *storeWithoutCreativeUpdater) CancelBooking(ctx context.Context, ext string, now time.Time) (Sponsor, error) {
+	return w.inner.CancelBooking(ctx, ext, now)
+}
+func (w *storeWithoutCreativeUpdater) RejectPending(ctx context.Context, ext string, now time.Time) (Sponsor, error) {
+	return w.inner.RejectPending(ctx, ext, now)
+}
+func (w *storeWithoutCreativeUpdater) MarkRefundRequired(ctx context.Context, ext string, now time.Time) (Sponsor, error) {
+	return w.inner.MarkRefundRequired(ctx, ext, now)
+}
+func (w *storeWithoutCreativeUpdater) ExpireEnded(ctx context.Context, now time.Time) (int64, error) {
+	return w.inner.ExpireEnded(ctx, now)
+}
+func (w *storeWithoutCreativeUpdater) PruneStalePending(ctx context.Context, cutoff, now time.Time) (int64, error) {
+	return w.inner.PruneStalePending(ctx, cutoff, now)
+}
+func (w *storeWithoutCreativeUpdater) SpotlightAvailability(ctx context.Context, now time.Time) (SpotlightAvailability, error) {
+	return w.inner.SpotlightAvailability(ctx, now)
+}
+func (w *storeWithoutCreativeUpdater) GridAvailability(ctx context.Context, maxGrid int, now time.Time) (GridAvailability, error) {
+	return w.inner.GridAvailability(ctx, maxGrid, now)
+}
+func (w *storeWithoutCreativeUpdater) ListLiveActive(ctx context.Context, now time.Time) ([]Sponsor, error) {
+	return w.inner.ListLiveActive(ctx, now)
+}
+func (w *storeWithoutCreativeUpdater) FindByExternalID(ctx context.Context, ext string) (*Sponsor, error) {
+	return w.inner.FindByExternalID(ctx, ext)
+}
+func (w *storeWithoutCreativeUpdater) FindByCheckoutID(ctx context.Context, cid string) (*Sponsor, error) {
+	return w.inner.FindByCheckoutID(ctx, cid)
+}
+func (w *storeWithoutCreativeUpdater) FindByOrderID(ctx context.Context, oid string) (*Sponsor, error) {
+	return w.inner.FindByOrderID(ctx, oid)
+}
+func (w *storeWithoutCreativeUpdater) ListForOwner(ctx context.Context, owner string, limit, offset int) ([]Sponsor, error) {
+	return w.inner.ListForOwner(ctx, owner, limit, offset)
+}
+
+func TestHandlePolarOrderPaidPropagatesCheckoutLookupStorageErrors(t *testing.T) {
+	dbErr := storageError(errors.New("db connection refused"))
+	store := &faultInjectStore{
+		MemoryStore:       NewMemoryStore(),
+		findByCheckoutErr: dbErr,
+	}
+	cfg := DefaultConfig()
+	cfg.Store = store
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	sp, matched, err := svc.HandlePolarOrderPaid(context.Background(), "ord_1", "chk_1", 9900, nil)
+	if err == nil || !errors.Is(err, ErrStorage) {
+		t.Fatalf("expected ErrStorage propagated from FindByCheckoutID, got sp=%v matched=%v err=%v", sp, matched, err)
+	}
+	if sp != nil || matched {
+		t.Fatalf("expected nil sponsor and matched=false on lookup error, got sp=%v matched=%v", sp, matched)
+	}
+}
+
+func TestGetSetupStateReflectsRefundRequiredAndPropagatesErrors(t *testing.T) {
+	var verifyErr error
+	var verifyResult PolarCheckoutVerification
+
+	cfg := DefaultConfig()
+	cfg.SiteDomain = "everyicon.dev"
+	cfg.SetupSecret = "setup-secret"
+	cfg.MaxGridSlots = 1
+	cfg.PolarMonthlyProductID = "prod_m"
+	cfg.CreatePolarCheckout = func(context.Context, PolarCheckoutRequest) (PolarCheckoutResult, error) {
+		return PolarCheckoutResult{CheckoutID: "chk_race", CheckoutURL: "https://buy.polar.sh/chk_race"}, nil
+	}
+	cfg.VerifyPolarCheckout = func(context.Context, string) (PolarCheckoutVerification, error) {
+		return verifyResult, verifyErr
+	}
+
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	ctx := context.Background()
+
+	// Start checkout while grid has capacity (0/1).
+	resp, err := svc.StartSiteCheckout(ctx, SiteCheckoutRequest{Interval: "monthly"})
+	if err != nil {
+		t.Fatalf("StartSiteCheckout: %v", err)
+	}
+	tok := svc.SignSetupToken(resp.BookingID)
+
+	// Fill the sole grid slot before verification completes.
+	filler := NewCreateBooking(PlacementGrid, DurationMonth, "Filler", "Takes sole slot", "https://filler.dev")
+	filler.ExternalID = "sp_filler"
+	if _, err := svc.CreatePendingBooking(ctx, filler); err != nil {
+		t.Fatalf("CreatePendingBooking filler: %v", err)
+	}
+	if _, err := svc.ActivatePaid(ctx, "sp_filler", "ord_filler", 9900); err != nil {
+		t.Fatalf("ActivatePaid filler: %v", err)
+	}
+
+	// Transient provider error must propagate instead of silently claiming unpaid/pending.
+	verifyErr = errors.New("polar API 503")
+	if _, err := svc.GetSetupState(ctx, resp.BookingID, tok, "chk_race"); err == nil {
+		t.Fatal("expected VerifyPolarCheckout error to propagate from GetSetupState")
+	}
+
+	// Underpayment activation error must propagate.
+	verifyErr = nil
+	verifyResult = PolarCheckoutVerification{Paid: true, OrderID: "ord_under", PaidAmountCents: 100}
+	if _, err := svc.GetSetupState(ctx, resp.BookingID, tok, "chk_race"); !errors.Is(err, ErrUnderpayment) {
+		t.Fatalf("expected ErrUnderpayment propagated from GetSetupState, got %v", err)
+	}
+
+	// Full-grid paid checkout transitions to refund_required and GetSetupState returns actual persisted state!
+	verifyResult = PolarCheckoutVerification{Paid: true, OrderID: "ord_refund", PaidAmountCents: DefaultSiteMonthlyPriceCents}
+	state, err := svc.GetSetupState(ctx, resp.BookingID, tok, "chk_race")
+	if err != nil {
+		t.Fatalf("GetSetupState on refund_required: %v", err)
+	}
+	if state.Status != string(StatusRefundRequired) || !state.Paid {
+		t.Fatalf("expected status=refund_required and paid=true, got %+v", state)
+	}
+}
+
+func TestStartSiteCheckoutCleanupDetachedContextAttachFailureAndInvalidProviderURL(t *testing.T) {
+	// 1. Provider fails with already-canceled request context: CancelBooking still succeeds via detached context.
+	store := &faultInjectStore{MemoryStore: NewMemoryStore()}
+	var createdBookingID string
+	cfg := DefaultConfig()
+	cfg.Store = store
+	cfg.SiteDomain = "everyicon.dev"
+	cfg.SetupSecret = "setup-secret"
+	cfg.PolarMonthlyProductID = "prod_m"
+	cfg.CreatePolarCheckout = func(_ context.Context, req PolarCheckoutRequest) (PolarCheckoutResult, error) {
+		createdBookingID = req.BookingID
+		return PolarCheckoutResult{}, context.Canceled
+	}
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	// Cancel inside provider callback to simulate client disconnect mid-request.
+	cfg.CreatePolarCheckout = func(_ context.Context, req PolarCheckoutRequest) (PolarCheckoutResult, error) {
+		createdBookingID = req.BookingID
+		cancel()
+		return PolarCheckoutResult{}, context.Canceled
+	}
+	svc, _ = NewService(cfg)
+
+	if _, err := svc.StartSiteCheckout(canceledCtx, SiteCheckoutRequest{Interval: "monthly"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if store.cancelSawCanceled {
+		t.Fatal("CancelBooking cleanup must use detached context, not the canceled request context")
+	}
+	rec, err := svc.FindByExternalID(context.Background(), createdBookingID)
+	if err != nil || rec == nil || rec.Status != string(StatusCanceled) {
+		t.Fatalf("expected booking canceled after provider failure, got %+v err=%v", rec, err)
+	}
+
+	// 2. Cleanup store failure is joined with provider error instead of silently discarded.
+	cleanupErr := storageError(errors.New("cleanup db down"))
+	store.cancelBookingErr = cleanupErr
+	providerErr := errors.New("polar timeout")
+	cfg.CreatePolarCheckout = func(_ context.Context, req PolarCheckoutRequest) (PolarCheckoutResult, error) {
+		return PolarCheckoutResult{}, providerErr
+	}
+	svc, _ = NewService(cfg)
+	_, err = svc.StartSiteCheckout(context.Background(), SiteCheckoutRequest{Interval: "monthly"})
+	if !errors.Is(err, providerErr) || !errors.Is(err, ErrStorage) {
+		t.Fatalf("expected joined provider + cleanup error, got %v", err)
+	}
+	store.cancelBookingErr = nil
+
+	// 3. Invalid provider CheckoutURL cancels pending booking and returns ErrInvalidConfig.
+	cfg.CreatePolarCheckout = func(_ context.Context, req PolarCheckoutRequest) (PolarCheckoutResult, error) {
+		createdBookingID = req.BookingID
+		return PolarCheckoutResult{CheckoutID: "chk_bad_url", CheckoutURL: "javascript:alert(1)"}, nil
+	}
+	svc, _ = NewService(cfg)
+	if _, err := svc.StartSiteCheckout(context.Background(), SiteCheckoutRequest{Interval: "monthly"}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for invalid checkout URL, got %v", err)
+	}
+	rec, _ = svc.FindByExternalID(context.Background(), createdBookingID)
+	if rec == nil || rec.Status != string(StatusCanceled) {
+		t.Fatalf("expected booking canceled on invalid checkout URL, got %+v", rec)
+	}
+
+	// 4. AttachCheckoutID failure after valid provider session preserves booking as pending for reconciliation.
+	store.attachCheckoutErr = storageError(errors.New("transient attach error"))
+	cfg.CreatePolarCheckout = func(_ context.Context, req PolarCheckoutRequest) (PolarCheckoutResult, error) {
+		createdBookingID = req.BookingID
+		return PolarCheckoutResult{CheckoutID: "chk_orphaned", CheckoutURL: "https://buy.polar.sh/chk_orphaned"}, nil
+	}
+	svc, _ = NewService(cfg)
+	_, err = svc.StartSiteCheckout(context.Background(), SiteCheckoutRequest{Interval: "monthly"})
+	if !errors.Is(err, ErrStorage) || !strings.Contains(err.Error(), "chk_orphaned") {
+		t.Fatalf("expected wrapped ErrStorage referencing chk_orphaned, got %v", err)
+	}
+	rec, _ = svc.FindByExternalID(context.Background(), createdBookingID)
+	if rec == nil || rec.Status != string(StatusPending) {
+		t.Fatalf("booking must remain pending for reconciliation after attach failure, got %+v", rec)
+	}
+}
+
+func TestBuildPublicPayloadConcurrentHouseFallbacksNoRaceAndImmutable(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SiteName = "EveryIcon"
+	cfg.SiteDomain = "everyicon.dev"
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	house := []HouseSponsor{
+		NewHouseSponsor("h1", "Alpha", "First house", "https://alpha.dev"),
+		NewHouseSponsor("h2", "Beta", "Second house", "https://beta.dev"),
+		NewHouseSponsor("h3", "Gamma", "Third house", "https://gamma.dev"),
+		NewHouseSponsor("h4", "Delta", "Fourth house", "https://delta.dev"),
+	}
+	origOrder := []string{"h1", "h2", "h3", "h4"}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				p := svc.BuildPublicPayload(context.Background(), house)
+				if len(p.Items) != 4 {
+					t.Errorf("expected 4 items, got %d", len(p.Items))
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	for i, wantID := range origOrder {
+		if house[i].ID != wantID {
+			t.Fatalf("houseFallbacks mutated in place at index %d: got %q, want %q", i, house[i].ID, wantID)
+		}
+	}
+}
+
+func TestUnconfiguredPlaceholderExcludedFromActiveSlotsAndPublicPayloadButCountsOccupancy(t *testing.T) {
+	now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	cfg := DefaultConfig()
+	cfg.SiteDomain = "everyicon.dev"
+	cfg.SiteURL = "https://everyicon.dev"
+	cfg.SetupSecret = "setup-secret"
+	cfg.MaxGridSlots = 4
+	cfg.PolarMonthlyProductID = "prod_m"
+	cfg.Now = func() time.Time { return now }
+	cfg.CreatePolarCheckout = func(context.Context, PolarCheckoutRequest) (PolarCheckoutResult, error) {
+		return PolarCheckoutResult{CheckoutID: "chk_ph_1", CheckoutURL: "https://buy.polar.sh/chk_ph_1"}, nil
+	}
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. Add a spotlight-only active sponsor: ActiveCount (grid occupancy) must remain 0.
+	spot := NewCreateBooking(PlacementSpotlight, DurationWeek, "SpotCo", "Spotlight ad", "https://spot.dev")
+	spot.ExternalID = "sp_spot_only"
+	if _, err := svc.CreatePendingBooking(ctx, spot); err != nil {
+		t.Fatalf("create spot: %v", err)
+	}
+	if _, err := svc.ActivatePaid(ctx, "sp_spot_only", "ord_spot", 10000); err != nil {
+		t.Fatalf("activate spot: %v", err)
+	}
+	pSpot := svc.BuildPublicPayload(ctx, nil)
+	if pSpot.ActiveCount != 0 {
+		t.Fatalf("expected grid ActiveCount=0 with spotlight-only booking, got %d", pSpot.ActiveCount)
+	}
+
+	// 2. Start & pay for a self-serve grid checkout (unconfigured placeholder).
+	checkout, err := svc.StartSiteCheckout(ctx, SiteCheckoutRequest{Interval: "monthly"})
+	if err != nil {
+		t.Fatalf("StartSiteCheckout: %v", err)
+	}
+	if _, _, err := svc.HandlePolarOrderPaid(ctx, "ord_ph_1", "chk_ph_1", DefaultSiteMonthlyPriceCents, nil); err != nil {
+		t.Fatalf("HandlePolarOrderPaid: %v", err)
+	}
+
+	// Neither ActiveSlots nor BuildPublicPayload may expose the unconfigured placeholder.
+	slots, err := svc.ActiveSlots(ctx, nil)
+	if err != nil {
+		t.Fatalf("ActiveSlots: %v", err)
+	}
+	if len(slots.Grid) != 0 {
+		t.Fatalf("ActiveSlots must exclude unconfigured placeholder, got %+v", slots.Grid)
+	}
+	pUnconf := svc.BuildPublicPayload(ctx, nil)
+	for _, it := range pUnconf.Items {
+		if it.ID == checkout.BookingID {
+			t.Fatalf("BuildPublicPayload must exclude unconfigured placeholder, got %+v", it)
+		}
+	}
+	// Grid occupancy MUST still count the active unconfigured grid booking (1/4), matching GridAvailability.
+	avail, err := svc.GridAvailability(ctx)
+	if err != nil {
+		t.Fatalf("GridAvailability: %v", err)
+	}
+	if avail.ActiveCount != 1 || pUnconf.ActiveCount != avail.ActiveCount || pUnconf.MaxSlots != avail.MaxSlots {
+		t.Fatalf("public payload occupancy (%d/%d) must match GridAvailability (%d/%d)", pUnconf.ActiveCount, pUnconf.MaxSlots, avail.ActiveCount, avail.MaxSlots)
+	}
+
+	// 3. Configure creative -> now appears in BOTH ActiveSlots and BuildPublicPayload.
+	tok := svc.SignSetupToken(checkout.BookingID)
+	if _, err := svc.SaveSetupCreative(ctx, checkout.BookingID, tok, SetupCreativeInput{
+		Name:    "ConfiguredCo",
+		Tagline: "Real sponsor creative ready",
+		URL:     "https://configured.dev",
+	}); err != nil {
+		t.Fatalf("SaveSetupCreative: %v", err)
+	}
+
+	slotsAfter, err := svc.ActiveSlots(ctx, nil)
+	if err != nil {
+		t.Fatalf("ActiveSlots after setup: %v", err)
+	}
+	if len(slotsAfter.Grid) != 1 || slotsAfter.Grid[0].Name != "ConfiguredCo" {
+		t.Fatalf("expected ConfiguredCo in ActiveSlots, got %+v", slotsAfter.Grid)
+	}
+	pAfter := svc.BuildPublicPayload(ctx, nil)
+	if pAfter.ActiveCount != 1 {
+		t.Fatalf("expected ActiveCount=1 after setup, got %d", pAfter.ActiveCount)
+	}
+	foundLocal := false
+	for _, it := range pAfter.Items {
+		if it.ID == checkout.BookingID && it.Name == "ConfiguredCo" {
+			foundLocal = true
+		}
+	}
+	if !foundLocal {
+		t.Fatalf("expected ConfiguredCo in BuildPublicPayload items, got %+v", pAfter.Items)
+	}
+}
+
+func TestPublicFeedHandlerReturns503NoStoreOnLocalStorageOutage(t *testing.T) {
+	store := &faultInjectStore{
+		MemoryStore:       NewMemoryStore(),
+		listLiveActiveErr: storageError(errors.New("sqlite busy")),
+	}
+	cfg := DefaultConfig()
+	cfg.Store = store
+	cfg.SiteDomain = "everyicon.dev"
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	if _, err := svc.BuildPublicPayloadE(context.Background(), nil); !errors.Is(err, ErrStorage) {
+		t.Fatalf("expected ErrStorage from BuildPublicPayloadE, got %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/sponsors", nil)
+	resp := svc.PublicFeedHandler(nil)(web.NewRequest(req))
+	if resp.Status != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on local storage failure, got %d", resp.Status)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store on outage, got %q", cc)
+	}
+}
+
+func TestCheckoutReadinessRequiresCreativeUpdaterAndValidSiteConfig(t *testing.T) {
+	// 1. Custom store omitting CreativeUpdater disables API self-serve checkout and never calls provider.
+	providerCalled := false
+	cfg := DefaultConfig()
+	cfg.Store = &storeWithoutCreativeUpdater{inner: NewMemoryStore()}
+	cfg.SiteDomain = "everyicon.dev"
+	cfg.SetupSecret = "setup-secret"
+	cfg.PolarMonthlyProductID = "prod_m"
+	cfg.PolarYearlyProductID = "prod_y"
+	cfg.CreatePolarCheckout = func(context.Context, PolarCheckoutRequest) (PolarCheckoutResult, error) {
+		providerCalled = true
+		return PolarCheckoutResult{CheckoutID: "chk_1", CheckoutURL: "https://buy.polar.sh/chk_1"}, nil
+	}
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	payload := svc.BuildPublicPayload(context.Background(), nil)
+	if payload.SiteCheckoutReady {
+		t.Fatal("expected SiteCheckoutReady=false when store lacks CreativeUpdater")
+	}
+	for _, p := range payload.Plans {
+		if p.Enabled {
+			t.Fatalf("expected plan %s disabled without CreativeUpdater", p.Interval)
+		}
+	}
+	if _, err := svc.StartSiteCheckout(context.Background(), SiteCheckoutRequest{Interval: "monthly"}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig without CreativeUpdater, got %v", err)
+	}
+	if providerCalled {
+		t.Fatal("CreatePolarCheckout must not be called when store lacks CreativeUpdater")
+	}
+
+	// 2. Missing both SiteURL and SiteDomain fails with ErrInvalidConfig instead of falling back to kitze.io/sponsors.
+	cfgNoSite := DefaultConfig()
+	cfgNoSite.SetupSecret = "setup-secret"
+	cfgNoSite.PolarMonthlyProductID = "prod_m"
+	cfgNoSite.CreatePolarCheckout = func(context.Context, PolarCheckoutRequest) (PolarCheckoutResult, error) {
+		return PolarCheckoutResult{CheckoutID: "chk_nosite", CheckoutURL: "https://buy.polar.sh/chk_nosite"}, nil
+	}
+	svcNoSite, err := NewService(cfgNoSite)
+	if err != nil {
+		t.Fatalf("NewService no site: %v", err)
+	}
+	if svcNoSite.BuildPublicPayload(context.Background(), nil).SiteCheckoutReady {
+		t.Fatal("expected SiteCheckoutReady=false when SiteURL and SiteDomain are both empty")
+	}
+	if _, err := svcNoSite.StartSiteCheckout(context.Background(), SiteCheckoutRequest{Interval: "monthly"}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig with missing site config, got %v", err)
+	}
+
+	// 3. Domain-only config and trailing-slash SiteURL produce clean setup URLs without double slashes.
+	for _, tc := range []struct {
+		name       string
+		siteURL    string
+		siteDomain string
+		wantPrefix string
+	}{
+		{name: "domain-only", siteDomain: "everyicon.dev", wantPrefix: "https://everyicon.dev/sponsors/setup?booking="},
+		{name: "trailing-slash", siteURL: "https://everyicon.dev/", wantPrefix: "https://everyicon.dev/sponsors/setup?booking="},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotSuccessURL string
+			c := DefaultConfig()
+			c.SiteURL = tc.siteURL
+			c.SiteDomain = tc.siteDomain
+			c.SetupSecret = "setup-secret"
+			c.PolarMonthlyProductID = "prod_m"
+			c.CreatePolarCheckout = func(_ context.Context, req PolarCheckoutRequest) (PolarCheckoutResult, error) {
+				gotSuccessURL = req.SuccessURL
+				return PolarCheckoutResult{CheckoutID: "chk_ok", CheckoutURL: "https://buy.polar.sh/chk_ok"}, nil
+			}
+			s, err := NewService(c)
+			if err != nil {
+				t.Fatalf("NewService: %v", err)
+			}
+			resp, err := s.StartSiteCheckout(context.Background(), SiteCheckoutRequest{Interval: "monthly"})
+			if err != nil {
+				t.Fatalf("StartSiteCheckout: %v", err)
+			}
+			if !strings.HasPrefix(gotSuccessURL, tc.wantPrefix) {
+				t.Fatalf("expected SuccessURL prefix %q, got %q", tc.wantPrefix, gotSuccessURL)
+			}
+			if !strings.HasPrefix(resp.SetupURL, tc.wantPrefix) {
+				t.Fatalf("expected SetupURL prefix %q, got %q", tc.wantPrefix, resp.SetupURL)
+			}
+		})
+	}
+}
+
+func TestAnnualPricingConsistencyAndSavingsDerivation(t *testing.T) {
+	cases := []struct {
+		name             string
+		monthlyCents     int64
+		yearlyTotalCents int64
+		wantMonthlyEquiv int64
+		wantYearlyLabel  string
+		wantSavingsBadge string
+	}{
+		{
+			name:             "annual-equals-12x-monthly-zero-savings",
+			monthlyCents:     9900,
+			yearlyTotalCents: 118800,
+			wantMonthlyEquiv: 9900,
+			wantYearlyLabel:  "$99/mo",
+			wantSavingsBadge: "",
+		},
+		{
+			name:             "annual-more-expensive-than-monthly",
+			monthlyCents:     9900,
+			yearlyTotalCents: 130000,
+			wantMonthlyEquiv: 10833,
+			wantYearlyLabel:  "$108.33/mo",
+			wantSavingsBadge: "",
+		},
+		{
+			name:             "default-30-percent-savings",
+			monthlyCents:     9900,
+			yearlyTotalCents: 82800,
+			wantMonthlyEquiv: 6900,
+			wantYearlyLabel:  "$69/mo",
+			wantSavingsBadge: "Save 30%",
+		},
+		{
+			name:             "fractional-round-half-up",
+			monthlyCents:     10000,
+			yearlyTotalCents: 83750,
+			wantMonthlyEquiv: 6979,
+			wantYearlyLabel:  "$69.79/mo",
+			wantSavingsBadge: "Save 30%",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.MonthlyPriceCents = tc.monthlyCents
+			cfg.YearlyTotalCents = tc.yearlyTotalCents
+			// Intentionally leave YearlyMonthlyPriceCents at default (6900) to verify YearlyTotalCents is authoritative.
+			svc, err := NewService(cfg)
+			if err != nil {
+				t.Fatalf("NewService: %v", err)
+			}
+			payload := svc.BuildPublicPayload(context.Background(), nil)
+			yearly := payload.Plans[0]
+			if yearly.MonthlyEquivCents != tc.wantMonthlyEquiv || yearly.Label != tc.wantYearlyLabel || yearly.SavingsBadge != tc.wantSavingsBadge {
+				t.Fatalf("got yearly plan %+v, want equiv=%d label=%q badge=%q",
+					yearly, tc.wantMonthlyEquiv, tc.wantYearlyLabel, tc.wantSavingsBadge)
+			}
+		})
+	}
+}
+
+func TestSponsorErrorResponseStatusCodes(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+	}{
+		{name: "invalid-config-domain", err: invalidConfigError("missing key"), wantStatus: http.StatusServiceUnavailable},
+		{name: "invalid-config-sentinel", err: fmt.Errorf("wrap: %w", ErrInvalidConfig), wantStatus: http.StatusServiceUnavailable},
+		{name: "invalid-input", err: invalidInputError("bad field"), wantStatus: http.StatusUnprocessableEntity},
+		{name: "underpayment", err: underpaymentError(9900, 1000), wantStatus: http.StatusUnprocessableEntity},
+		{name: "not-found", err: notFoundError(), wantStatus: http.StatusNotFound},
+		{name: "conflict", err: conflictError("dup"), wantStatus: http.StatusConflict},
+		{name: "refund-required", err: refundRequiredError("full"), wantStatus: http.StatusConflict},
+		{name: "refund-required-wrapped", err: fmt.Errorf("wrap: %w", ErrRefundRequired), wantStatus: http.StatusConflict},
+		{name: "grid-full", err: gridCapacityFullError(), wantStatus: http.StatusConflict},
+		{name: "spotlight-lifetime", err: spotlightLifetimeTakenError(), wantStatus: http.StatusConflict},
+		{name: "rate-limited", err: rateLimitedError("slow down"), wantStatus: http.StatusTooManyRequests},
+		{name: "remote-feed", err: remoteFeedError("upstream 500"), wantStatus: http.StatusBadGateway},
+		{name: "remote-feed-wrapped", err: fmt.Errorf("wrap: %w", ErrRemoteFeed), wantStatus: http.StatusBadGateway},
+		{name: "storage-domain", err: storageError(errors.New("pg down")), wantStatus: http.StatusInternalServerError},
+		{name: "storage-sentinel", err: fmt.Errorf("wrap: %w", ErrStorage), wantStatus: http.StatusInternalServerError},
+		{name: "unknown-db-error", err: errors.New("connection reset by peer"), wantStatus: http.StatusInternalServerError},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := sponsorErrorResponse(tc.err)
+			if resp.Status != tc.wantStatus {
+				t.Fatalf("sponsorErrorResponse(%v) status = %d, want %d", tc.err, resp.Status, tc.wantStatus)
+			}
+		})
 	}
 }

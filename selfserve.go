@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -167,6 +169,103 @@ func clientIPFromContext(ctx context.Context) string {
 
 func canUpdateCreativeStatus(status string) bool {
 	return status == string(StatusPending) || status == string(StatusActive)
+}
+
+func isPendingSetupPlaceholder(sp Sponsor) bool {
+	return sp.Badge != nil && *sp.Badge == PendingSetupBadge
+}
+
+func resolveSitePricing(cfg Config) (monthlyCents, yearlyMonthlyCents, yearlyTotalCents, savingsPct int64) {
+	monthlyCents = cfg.MonthlyPriceCents
+	if monthlyCents <= 0 {
+		monthlyCents = DefaultSiteMonthlyPriceCents
+	}
+
+	yearlyTotalCents = cfg.YearlyTotalCents
+	if yearlyTotalCents <= 0 {
+		if cfg.YearlyMonthlyPriceCents > 0 && cfg.YearlyMonthlyPriceCents <= math.MaxInt64/12 {
+			yearlyTotalCents = cfg.YearlyMonthlyPriceCents * 12
+		} else {
+			yearlyTotalCents = DefaultSiteYearlyTotalCents
+		}
+	}
+
+	yearlyMonthlyCents = yearlyTotalCents / 12
+	if yearlyTotalCents%12 >= 6 {
+		yearlyMonthlyCents++
+	}
+
+	if monthlyCents > 0 && monthlyCents <= math.MaxInt64/12 {
+		annualAtMonthly := monthlyCents * 12
+		if annualAtMonthly > yearlyTotalCents {
+			savingsPct = ((annualAtMonthly - yearlyTotalCents) * 100) / annualAtMonthly
+		}
+	}
+	return monthlyCents, yearlyMonthlyCents, yearlyTotalCents, savingsPct
+}
+
+func resolveSelfServeSetupOriginAndPath(cfg Config) (string, string, error) {
+	var origin string
+	if rawSiteURL := strings.TrimSpace(cfg.SiteURL); rawSiteURL != "" {
+		parsed, err := ValidateHTTPSURL(rawSiteURL)
+		if err != nil {
+			return "", "", invalidConfigError("SiteURL must be a valid https:// origin: " + err.Error())
+		}
+		if parsed.RawQuery != "" || parsed.Fragment != "" {
+			return "", "", invalidConfigError("SiteURL must not contain query parameters or fragments")
+		}
+		origin = strings.TrimRight(parsed.String(), "/")
+	} else if rawDomain := strings.TrimSpace(cfg.SiteDomain); rawDomain != "" {
+		parsed, err := ValidateHTTPSURL("https://" + rawDomain)
+		if err != nil {
+			return "", "", invalidConfigError("SiteDomain must be a valid hostname: " + err.Error())
+		}
+		if (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return "", "", invalidConfigError("SiteDomain must be a bare hostname without path, query, or fragment")
+		}
+		origin = "https://" + parsed.Host
+	} else {
+		return "", "", invalidConfigError("SiteURL or SiteDomain must be configured for self-serve checkout")
+	}
+
+	setupPath := strings.TrimSpace(cfg.SetupPath)
+	if setupPath == "" {
+		setupPath = "/sponsors/setup"
+	}
+	if !strings.HasPrefix(setupPath, "/") {
+		return "", "", invalidConfigError("SetupPath must start with '/'")
+	}
+	validSetupPath, err := validateRootRelativePath(setupPath, "SetupPath", false)
+	if err != nil {
+		return "", "", invalidConfigError(err.Error())
+	}
+	return origin, validSetupPath, nil
+}
+
+func (s *Service) checkSelfServeAPIReady(cfg Config) (string, string, error) {
+	if strings.TrimSpace(cfg.SetupSecret) == "" {
+		return "", "", invalidConfigError("SetupSecret must be configured for self-serve checkout")
+	}
+	if _, ok := s.getStore().(CreativeUpdater); !ok {
+		return "", "", invalidConfigError("configured sponsor store does not support UpdateCreative")
+	}
+	return resolveSelfServeSetupOriginAndPath(cfg)
+}
+
+func isDirectCheckoutReady(rawURL string) bool {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return false
+	}
+	_, err := ValidateHTTPSURL(trimmed)
+	return err == nil
+}
+
+func (s *Service) planReadiness(cfg Config, productID, directURL string) (apiReady, directReady bool) {
+	_, _, apiErr := s.checkSelfServeAPIReady(cfg)
+	apiReady = cfg.CreatePolarCheckout != nil && strings.TrimSpace(productID) != "" && apiErr == nil
+	directReady = isDirectCheckoutReady(directURL)
+	return apiReady, directReady
 }
 
 func formatUSDCents(cents int64) string {
@@ -462,7 +561,23 @@ func (s *Service) UpdateCreative(ctx context.Context, externalID string, input S
 // BuildPublicPayload merges local DB-backed paid sponsors (excluding unconfigured placeholders),
 // live remote Kitze network sponsors (cached with stale-while-revalidate), and optional house fallbacks,
 // alongside single-site self-serve pricing & checkout configuration.
+// For explicit local-storage error handling (e.g. HTTP handlers), prefer BuildPublicPayloadE.
 func (s *Service) BuildPublicPayload(ctx context.Context, houseFallbacks []HouseSponsor) PublicSiteSponsorsPayload {
+	payload, _ := s.buildPublicPayload(ctx, houseFallbacks)
+	return payload
+}
+
+// BuildPublicPayloadE builds the public sponsors payload and returns an error if querying local
+// sponsor inventory or grid availability fails, preventing callers from caching empty local feeds.
+func (s *Service) BuildPublicPayloadE(ctx context.Context, houseFallbacks []HouseSponsor) (PublicSiteSponsorsPayload, error) {
+	payload, err := s.buildPublicPayload(ctx, houseFallbacks)
+	if err != nil {
+		return PublicSiteSponsorsPayload{}, err
+	}
+	return payload, nil
+}
+
+func (s *Service) buildPublicPayload(ctx context.Context, houseFallbacks []HouseSponsor) (PublicSiteSponsorsPayload, error) {
 	cfg := s.Config()
 	refTag := cfg.NormalizedRefTag()
 	if refTag == "" {
@@ -488,33 +603,18 @@ func (s *Service) BuildPublicPayload(ctx context.Context, houseFallbacks []House
 		setupPath = "/sponsors/setup"
 	}
 
-	perks := cfg.Perks
+	perks := slices.Clone(cfg.Perks)
 	if len(perks) == 0 {
 		perks = DefaultSitePerks(siteName)
 	}
 
-	monthlyCents := cfg.MonthlyPriceCents
-	if monthlyCents <= 0 {
-		monthlyCents = DefaultSiteMonthlyPriceCents
-	}
-	yearlyMonthlyCents := cfg.YearlyMonthlyPriceCents
-	if yearlyMonthlyCents <= 0 {
-		yearlyMonthlyCents = DefaultSiteYearlyMonthlyPriceCents
-	}
-	yearlyTotalCents := cfg.YearlyTotalCents
-	if yearlyTotalCents <= 0 {
-		yearlyTotalCents = DefaultSiteYearlyTotalCents
-	}
+	monthlyCents, yearlyMonthlyCents, yearlyTotalCents, savingsPct := resolveSitePricing(cfg)
 
-	monthlyReady := (cfg.CreatePolarCheckout != nil && strings.TrimSpace(cfg.PolarMonthlyProductID) != "") ||
-		strings.TrimSpace(cfg.PolarMonthlyCheckoutURL) != ""
-	yearlyReady := (cfg.CreatePolarCheckout != nil && strings.TrimSpace(cfg.PolarYearlyProductID) != "") ||
-		strings.TrimSpace(cfg.PolarYearlyCheckoutURL) != ""
+	monthlyAPIReady, monthlyDirectReady := s.planReadiness(cfg, cfg.PolarMonthlyProductID, cfg.PolarMonthlyCheckoutURL)
+	yearlyAPIReady, yearlyDirectReady := s.planReadiness(cfg, cfg.PolarYearlyProductID, cfg.PolarYearlyCheckoutURL)
+	monthlyReady := monthlyAPIReady || monthlyDirectReady
+	yearlyReady := yearlyAPIReady || yearlyDirectReady
 
-	savingsPct := int64(0)
-	if monthlyCents > yearlyMonthlyCents && monthlyCents > 0 {
-		savingsPct = ((monthlyCents - yearlyMonthlyCents) * 100) / monthlyCents
-	}
 	savingsBadge := ""
 	if savingsPct > 0 {
 		savingsBadge = fmt.Sprintf("Save %d%%", savingsPct)
@@ -541,17 +641,27 @@ func (s *Service) BuildPublicPayload(ctx context.Context, houseFallbacks []House
 	}
 
 	// 1. Collect local configured paid bookings first so direct site sponsors always appear prominently.
-	localConfigured := make(map[string]struct{})
 	items := make([]SiteSponsorItem, 0, cfg.MaxGridSlots)
 	seen := make(map[string]struct{})
 
 	now := s.now()
 	day := utcDayFromUnix(now.Unix())
-	liveLocal, err := s.getStore().ListLiveActive(ctx, now)
-	if err == nil && len(liveLocal) > 0 {
+	store := s.getStore()
+	liveLocal, liveErr := store.ListLiveActive(ctx, now)
+	gridAvail, gridErr := store.GridAvailability(ctx, cfg.MaxGridSlots, now)
+	localErr := errors.Join(liveErr, gridErr)
+
+	activeCount := 0
+	maxSlots := cfg.MaxGridSlots
+	if gridErr == nil {
+		activeCount = gridAvail.ActiveCount
+		maxSlots = gridAvail.MaxSlots
+	}
+
+	if liveErr == nil && len(liveLocal) > 0 {
 		configured := make([]Sponsor, 0, len(liveLocal))
 		for _, sp := range liveLocal {
-			if sp.Badge != nil && *sp.Badge == PendingSetupBadge {
+			if isPendingSetupPlaceholder(sp) {
 				continue
 			}
 			configured = append(configured, sp)
@@ -564,7 +674,6 @@ func (s *Service) BuildPublicPayload(ctx context.Context, houseFallbacks []House
 				continue
 			}
 			seen[sp.ExternalID] = struct{}{}
-			localConfigured[sp.ExternalID] = struct{}{}
 			items = append(items, SiteSponsorItem{
 				ID:      sp.ExternalID,
 				Name:    sp.Name,
@@ -584,17 +693,14 @@ func (s *Service) BuildPublicPayload(ctx context.Context, houseFallbacks []House
 	defer cancel()
 	remoteItems, remoteErr := s.FetchRemoteFeed(fetchCtx)
 
-	remoteIDs := make(map[string]struct{}, len(remoteItems))
 	paidPool := make([]HouseSponsor, 0, len(remoteItems))
 	if remoteErr == nil && len(remoteItems) > 0 {
 		for _, item := range remoteItems {
-			h := item.ToHouseSponsor()
-			remoteIDs[h.ID] = struct{}{}
-			paidPool = append(paidPool, h)
+			paidPool = append(paidPool, item.ToHouseSponsor())
 		}
 	}
 
-	housePool := houseFallbacks
+	housePool := slices.Clone(houseFallbacks)
 	if len(housePool) == 0 {
 		housePool = KitzeProducts(siteDomain)
 	}
@@ -672,9 +778,9 @@ func (s *Service) BuildPublicPayload(ctx context.Context, houseFallbacks []House
 		},
 		Plans:             plans,
 		SiteCheckoutReady: monthlyReady || yearlyReady,
-		ActiveCount:       len(localConfigured),
-		MaxSlots:          cfg.MaxGridSlots,
-	}
+		ActiveCount:       activeCount,
+		MaxSlots:          maxSlots,
+	}, localErr
 }
 
 func directCheckoutURLWithEmail(rawURL, email string) (string, error) {
@@ -718,6 +824,8 @@ func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest
 		validatedEmail = validEmail
 	}
 
+	monthlyCents, _, yearlyTotalCents, _ := resolveSitePricing(cfg)
+
 	var productID string
 	var directCheckoutURL string
 	var expectedCents int64
@@ -725,22 +833,17 @@ func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest
 	if interval == IntervalYearly {
 		productID = strings.TrimSpace(cfg.PolarYearlyProductID)
 		directCheckoutURL = strings.TrimSpace(cfg.PolarYearlyCheckoutURL)
-		expectedCents = cfg.YearlyTotalCents
-		if expectedCents <= 0 {
-			expectedCents = DefaultSiteYearlyTotalCents
-		}
+		expectedCents = yearlyTotalCents
 		dur = DurationYear
 	} else {
 		productID = strings.TrimSpace(cfg.PolarMonthlyProductID)
 		directCheckoutURL = strings.TrimSpace(cfg.PolarMonthlyCheckoutURL)
-		expectedCents = cfg.MonthlyPriceCents
-		if expectedCents <= 0 {
-			expectedCents = DefaultSiteMonthlyPriceCents
-		}
+		expectedCents = monthlyCents
 		dur = DurationMonth
 	}
 
-	if cfg.CreatePolarCheckout == nil || productID == "" {
+	siteURL, setupPath, apiReadyErr := s.checkSelfServeAPIReady(cfg)
+	if cfg.CreatePolarCheckout == nil || productID == "" || apiReadyErr != nil {
 		if directCheckoutURL != "" {
 			checkoutURL, err := directCheckoutURLWithEmail(directCheckoutURL, validatedEmail)
 			if err != nil {
@@ -748,24 +851,10 @@ func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest
 			}
 			return SiteCheckoutResponse{CheckoutURL: checkoutURL}, nil
 		}
-		return SiteCheckoutResponse{}, invalidConfigError(fmt.Sprintf("Polar checkout is not configured for %s sponsorship", interval))
-	}
-
-	if strings.TrimSpace(cfg.SetupSecret) == "" {
-		return SiteCheckoutResponse{}, invalidConfigError("SetupSecret must be configured for self-serve checkout")
-	}
-
-	siteURL := strings.TrimRight(strings.TrimSpace(cfg.SiteURL), "/")
-	if siteURL == "" {
-		if cfg.SiteDomain != "" {
-			siteURL = "https://" + cfg.SiteDomain
-		} else {
-			siteURL = DefaultSponsorCheckoutURL
+		if cfg.CreatePolarCheckout == nil || productID == "" {
+			return SiteCheckoutResponse{}, invalidConfigError(fmt.Sprintf("Polar checkout is not configured for %s sponsorship", interval))
 		}
-	}
-	placeholderURL := siteURL
-	if _, err := ValidateHTTPSURL(placeholderURL); err != nil {
-		placeholderURL = DefaultSponsorCheckoutURL
+		return SiteCheckoutResponse{}, apiReadyErr
 	}
 
 	bookingInput := NewCreateBooking(
@@ -773,7 +862,7 @@ func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest
 		dur,
 		"New Sponsor",
 		"Pending ad configuration",
-		placeholderURL,
+		siteURL,
 	)
 	bookingInput.Badge = PendingSetupBadge
 	bookingInput.OwnerEmail = validatedEmail
@@ -784,14 +873,24 @@ func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest
 		return SiteCheckoutResponse{}, err
 	}
 
+	cancelPending := func() error {
+		base := ctx
+		if base == nil {
+			base = context.Background()
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(base), 5*time.Second)
+		defer cancel()
+		_, cleanupErr := s.CancelBooking(cleanupCtx, booking.ExternalID)
+		return cleanupErr
+	}
+
 	token := s.SignSetupToken(booking.ExternalID)
 	if token == "" {
-		_, _ = s.CancelBooking(ctx, booking.ExternalID)
-		return SiteCheckoutResponse{}, invalidConfigError("SetupSecret must be configured for self-serve checkout")
-	}
-	setupPath := strings.TrimSpace(cfg.SetupPath)
-	if setupPath == "" {
-		setupPath = "/sponsors/setup"
+		origErr := invalidConfigError("SetupSecret must be configured for self-serve checkout")
+		if cleanupErr := cancelPending(); cleanupErr != nil {
+			return SiteCheckoutResponse{}, errors.Join(origErr, cleanupErr)
+		}
+		return SiteCheckoutResponse{}, origErr
 	}
 	setupBase := fmt.Sprintf("%s%s?booking=%s&token=%s",
 		siteURL,
@@ -815,19 +914,37 @@ func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest
 		},
 	})
 	if err != nil {
-		_, _ = s.CancelBooking(ctx, booking.ExternalID)
+		cleanupErr := cancelPending()
 		if errors.Is(err, ErrInvalidConfig) && directCheckoutURL != "" {
 			checkoutURL, linkErr := directCheckoutURLWithEmail(directCheckoutURL, validatedEmail)
 			if linkErr == nil {
 				return SiteCheckoutResponse{CheckoutURL: checkoutURL}, nil
 			}
 		}
+		if cleanupErr != nil {
+			return SiteCheckoutResponse{}, errors.Join(err, cleanupErr)
+		}
 		return SiteCheckoutResponse{}, err
 	}
 
+	parsedCheckoutURL, urlErr := ValidateHTTPSURL(session.CheckoutURL)
+	if urlErr != nil {
+		origErr := invalidConfigError("Polar checkout returned an invalid checkout URL: " + urlErr.Error())
+		if cleanupErr := cancelPending(); cleanupErr != nil {
+			return SiteCheckoutResponse{}, errors.Join(origErr, cleanupErr)
+		}
+		return SiteCheckoutResponse{}, origErr
+	}
+
 	if checkoutID := strings.TrimSpace(session.CheckoutID); checkoutID != "" {
-		if err := s.AttachCheckoutID(ctx, booking.ExternalID, checkoutID); err != nil {
-			return SiteCheckoutResponse{}, err
+		base := ctx
+		if base == nil {
+			base = context.Background()
+		}
+		attachCtx, cancelAttach := context.WithTimeout(context.WithoutCancel(base), 5*time.Second)
+		defer cancelAttach()
+		if err := s.AttachCheckoutID(attachCtx, booking.ExternalID, checkoutID); err != nil {
+			return SiteCheckoutResponse{}, fmt.Errorf("failed to attach Polar checkout %q to booking %q: %w", checkoutID, booking.ExternalID, err)
 		}
 		if checkoutToken := s.SignSetupTokenForCheckout(booking.ExternalID, checkoutID); checkoutToken != "" {
 			setupBase = fmt.Sprintf("%s%s?booking=%s&token=%s",
@@ -840,7 +957,7 @@ func (s *Service) StartSiteCheckout(ctx context.Context, req SiteCheckoutRequest
 	}
 
 	return SiteCheckoutResponse{
-		CheckoutURL: session.CheckoutURL,
+		CheckoutURL: parsedCheckoutURL.String(),
 		BookingID:   booking.ExternalID,
 		SetupURL:    setupBase,
 	}, nil
@@ -872,8 +989,24 @@ func (s *Service) GetSetupState(ctx context.Context, externalID, token, checkout
 			}
 		}
 		if cid != "" {
-			if ver, err := cfg.VerifyPolarCheckout(ctx, cid); err == nil && ver.Paid && ver.OrderID != "" {
-				if activated, err := s.ActivatePaid(ctx, booking.ExternalID, ver.OrderID, ver.PaidAmountCents); err == nil {
+			ver, err := cfg.VerifyPolarCheckout(ctx, cid)
+			if err != nil {
+				return SetupStateResponse{}, err
+			}
+			if ver.Paid && strings.TrimSpace(ver.OrderID) != "" {
+				activated, err := s.ActivatePaid(ctx, booking.ExternalID, ver.OrderID, ver.PaidAmountCents)
+				if errors.Is(err, ErrRefundRequired) {
+					reloaded, reloadErr := s.FindByExternalID(ctx, booking.ExternalID)
+					if reloadErr != nil {
+						return SetupStateResponse{}, reloadErr
+					}
+					if reloaded == nil {
+						return SetupStateResponse{}, notFoundError()
+					}
+					booking = reloaded
+				} else if err != nil {
+					return SetupStateResponse{}, err
+				} else {
 					booking = &activated
 				}
 			}
@@ -913,7 +1046,11 @@ func (s *Service) HandlePolarOrderPaid(
 	}
 
 	if bookingID == "" && strings.TrimSpace(checkoutID) != "" {
-		if found, err := s.FindByCheckoutID(ctx, strings.TrimSpace(checkoutID)); err == nil && found != nil {
+		found, err := s.FindByCheckoutID(ctx, strings.TrimSpace(checkoutID))
+		if err != nil {
+			return nil, false, err
+		}
+		if found != nil {
 			bookingID = found.ExternalID
 		}
 	}
@@ -933,7 +1070,7 @@ func (s *Service) HandlePolarOrderPaid(
 
 func (s *Service) bookingToSetupState(b *Sponsor) SetupStateResponse {
 	cfg := s.Config()
-	configured := b.Badge == nil || *b.Badge != PendingSetupBadge
+	configured := !isPendingSetupPlaceholder(*b)
 	name := b.Name
 	tagline := b.Tagline
 	targetURL := b.URL
@@ -964,7 +1101,12 @@ func (s *Service) bookingToSetupState(b *Sponsor) SetupStateResponse {
 // PublicFeedHandler returns a reusable Laravel for Go web handler for GET /api/sponsors.
 func (s *Service) PublicFeedHandler(houseFallbacks []HouseSponsor) web.Handler {
 	return func(r *web.Request) *web.Response {
-		payload := s.BuildPublicPayload(r, houseFallbacks)
+		payload, err := s.BuildPublicPayloadE(r, houseFallbacks)
+		if err != nil {
+			return web.JSON(map[string]any{"message": "Sponsor inventory temporarily unavailable."}).
+				WithStatus(http.StatusServiceUnavailable).
+				WithHeader("Cache-Control", "no-store")
+		}
 		return web.JSON(payload).WithHeader("Cache-Control", "public, max-age=60")
 	}
 }
@@ -1025,16 +1167,30 @@ func (s *Service) SaveSetupHandler() web.Handler {
 }
 
 func sponsorErrorResponse(err error) *web.Response {
-	status := http.StatusUnprocessableEntity
+	status := http.StatusInternalServerError
+	var domainErr *Error
+
 	switch {
-	case errors.Is(err, ErrNotFound):
-		status = http.StatusNotFound
-	case errors.Is(err, ErrGridCapacityFull), errors.Is(err, ErrSpotlightLifetimeTaken), errors.Is(err, ErrConflict):
-		status = http.StatusConflict
-	case errors.Is(err, ErrRateLimited):
-		status = http.StatusTooManyRequests
 	case errors.Is(err, ErrInvalidConfig):
 		status = http.StatusServiceUnavailable
+	case errors.As(err, &domainErr):
+		status = domainErr.StatusCode()
+	case errors.Is(err, ErrRateLimited):
+		status = http.StatusTooManyRequests
+	case errors.Is(err, ErrNotFound):
+		status = http.StatusNotFound
+	case errors.Is(err, ErrInvalidInput), errors.Is(err, ErrUnderpayment):
+		status = http.StatusUnprocessableEntity
+	case errors.Is(err, ErrConflict),
+		errors.Is(err, ErrRefundRequired),
+		errors.Is(err, ErrGridCapacityFull),
+		errors.Is(err, ErrSpotlightLifetimeTaken):
+		status = http.StatusConflict
+	case errors.Is(err, ErrRemoteFeed):
+		status = http.StatusBadGateway
+	case errors.Is(err, ErrStorage):
+		status = http.StatusInternalServerError
 	}
+
 	return web.JSON(map[string]any{"message": err.Error()}).WithStatus(status)
 }

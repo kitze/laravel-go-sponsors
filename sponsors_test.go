@@ -393,6 +393,153 @@ func TestRemoteFeedCachingStaleWhileRevalidateAndFaultTolerance(t *testing.T) {
 	}
 }
 
+func TestRemoteFeedSlowOutageServesStaleAndRejectsNullCollections(t *testing.T) {
+	t.Parallel()
+
+	// 1. Slow upstream outage after fresh TTL expires: caller with short deadline still receives valid stale items.
+	var mu sync.Mutex
+	now := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+
+	var blockUpstream atomic.Bool
+	unblock := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if blockUpstream.Load() {
+			select {
+			case <-unblock:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"sponsors":[{"id":"s1","name":"Acme","tagline":"Tools","url":"https://acme.dev"}]}`))
+	}))
+	defer func() {
+		close(unblock)
+		srv.Close()
+	}()
+
+	cfg := sponsors.DefaultConfig()
+	cfg.RemoteFeedURL = srv.URL
+	cfg.AllowInsecureRemoteFeed = true
+	cfg.RemoteCacheTTLSecs = 30
+	cfg.RemoteStaleTTLSecs = 300
+	cfg.Now = getNow
+
+	svc, err := sponsors.NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// Prime cache.
+	initial, err := svc.FetchRemoteFeed(context.Background())
+	if err != nil || len(initial) != 1 || initial[0].ID != "s1" {
+		t.Fatalf("initial FetchRemoteFeed: items=%+v err=%v", initial, err)
+	}
+
+	// Advance past fresh TTL (within stale TTL) and stall upstream.
+	mu.Lock()
+	now = now.Add(60 * time.Second)
+	mu.Unlock()
+	blockUpstream.Store(true)
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	stale, err := svc.FetchRemoteFeed(shortCtx)
+	if err != nil {
+		t.Fatalf("expected stale fallback during slow upstream outage, got %v", err)
+	}
+	if len(stale) != 1 || stale[0].ID != "s1" {
+		t.Fatalf("unexpected stale items: %+v", stale)
+	}
+
+	// 2. JSON null feed collections must fail with ErrRemoteFeed (or serve stale), while [] clears the feed.
+	var bodyMu sync.Mutex
+	responseBody := `{"sponsors":[{"id":"keep","name":"KeepCo","tagline":"Kept","url":"https://keep.dev"}]}`
+	nullSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyMu.Lock()
+		b := responseBody
+		bodyMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(b))
+	}))
+	defer nullSrv.Close()
+
+	// Cold fetch with {"sponsors":null} and {"data":null} must return ErrRemoteFeed.
+	for _, nullPayload := range []string{`{"sponsors":null}`, `{"data":null}`} {
+		bodyMu.Lock()
+		responseBody = nullPayload
+		bodyMu.Unlock()
+
+		coldCfg := sponsors.DefaultConfig()
+		coldCfg.RemoteFeedURL = nullSrv.URL
+		coldCfg.AllowInsecureRemoteFeed = true
+		coldCfg.RemoteCacheTTLSecs = 0
+		coldSvc, err := sponsors.NewService(coldCfg)
+		if err != nil {
+			t.Fatalf("NewService cold: %v", err)
+		}
+		if _, err := coldSvc.FetchRemoteFeed(context.Background()); !errors.Is(err, sponsors.ErrRemoteFeed) {
+			t.Fatalf("expected ErrRemoteFeed for %s, got %v", nullPayload, err)
+		}
+	}
+
+	// Warm cache: {"sponsors":null} must trigger stale fallback rather than wiping cached items; [] clears cache.
+	bodyMu.Lock()
+	responseBody = `{"sponsors":[{"id":"keep","name":"KeepCo","tagline":"Kept","url":"https://keep.dev"}]}`
+	bodyMu.Unlock()
+
+	var now2Mu sync.Mutex
+	now2 := time.Date(2026, 8, 2, 0, 0, 0, 0, time.UTC)
+	warmCfg := sponsors.DefaultConfig()
+	warmCfg.RemoteFeedURL = nullSrv.URL
+	warmCfg.AllowInsecureRemoteFeed = true
+	warmCfg.RemoteCacheTTLSecs = 30
+	warmCfg.RemoteStaleTTLSecs = 300
+	warmCfg.Now = func() time.Time {
+		now2Mu.Lock()
+		defer now2Mu.Unlock()
+		return now2
+	}
+	warmSvc, err := sponsors.NewService(warmCfg)
+	if err != nil {
+		t.Fatalf("NewService warm: %v", err)
+	}
+	primed, err := warmSvc.FetchRemoteFeed(context.Background())
+	if err != nil || len(primed) != 1 {
+		t.Fatalf("primed FetchRemoteFeed: items=%+v err=%v", primed, err)
+	}
+
+	bodyMu.Lock()
+	responseBody = `{"sponsors":null}`
+	bodyMu.Unlock()
+	now2Mu.Lock()
+	now2 = now2.Add(60 * time.Second)
+	now2Mu.Unlock()
+
+	gotStale, err := warmSvc.FetchRemoteFeed(context.Background())
+	if err != nil || len(gotStale) != 1 || gotStale[0].ID != "keep" {
+		t.Fatalf("expected stale cache preserved when upstream sends sponsors:null, got items=%+v err=%v", gotStale, err)
+	}
+
+	// Explicit empty array [] validly clears the feed.
+	bodyMu.Lock()
+	responseBody = `{"sponsors":[]}`
+	bodyMu.Unlock()
+	now2Mu.Lock()
+	now2 = now2.Add(60 * time.Second)
+	now2Mu.Unlock()
+
+	cleared, err := warmSvc.FetchRemoteFeed(context.Background())
+	if err != nil || len(cleared) != 0 {
+		t.Fatalf("expected explicit [] to clear feed, got items=%+v err=%v", cleared, err)
+	}
+}
+
 func TestMasterHubHelpersAndLaravelPackageIntegration(t *testing.T) {
 	t.Parallel()
 

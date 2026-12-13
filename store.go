@@ -253,10 +253,10 @@ func (m *MemoryStore) ActivateComplimentary(_ context.Context, externalID string
 	}
 	booking := m.byID[id]
 
+	if isActiveComplimentary(booking) {
+		return booking.Clone(), nil
+	}
 	if booking.Status == string(StatusActive) {
-		if booking.PolarOrderID == nil && booking.PaidAmountCents == nil {
-			return booking.Clone(), nil
-		}
 		return Sponsor{}, conflictError(fmt.Sprintf("booking %q is already active as a paid booking", booking.ExternalID))
 	}
 	if booking.Status != string(StatusPending) {
@@ -314,6 +314,9 @@ func (m *MemoryStore) CancelBooking(_ context.Context, externalID string, now ti
 		return Sponsor{}, notFoundError()
 	}
 	rec := m.byID[id]
+	if rec.Status == string(StatusCanceled) {
+		return rec.Clone(), nil
+	}
 	if rec.Status != string(StatusPending) && rec.Status != string(StatusActive) {
 		return Sponsor{}, conflictError(fmt.Sprintf("booking %q has status %q and cannot be canceled", rec.ExternalID, rec.Status))
 	}
@@ -331,6 +334,9 @@ func (m *MemoryStore) RejectPending(_ context.Context, externalID string, now ti
 		return Sponsor{}, notFoundError()
 	}
 	rec := m.byID[id]
+	if rec.Status == string(StatusRejected) {
+		return rec.Clone(), nil
+	}
 	if rec.Status != string(StatusPending) {
 		return Sponsor{}, conflictError(fmt.Sprintf("booking %q has status %q and cannot be rejected", rec.ExternalID, rec.Status))
 	}
@@ -593,6 +599,13 @@ func (m *MemoryStore) countActiveGridLocked(nowSecs int64) int {
 		}
 	}
 	return count
+}
+
+func isActiveComplimentary(booking *Sponsor) bool {
+	return booking != nil &&
+		booking.Status == string(StatusActive) &&
+		booking.PolarOrderID == nil &&
+		booking.PaidAmountCents == nil
 }
 
 func isMatchingPaidReplay(booking *Sponsor, orderID string, paidAmountCents int64) bool {
